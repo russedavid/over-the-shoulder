@@ -2,7 +2,7 @@
 
 A desktop collaborator that follows a person's task, understands the surrounding conversation, and helps create the artifact they are working on.
 
-This repository defines the architecture and plan for the Over The Shoulder Coder desktop application.
+This repository defines the Python/PyObjC/AppKit Over The Shoulder Coder desktop application, keeping the native AppKit stack with a unified task workflow.
 
 - [Product and refactoring plan](docs/over-the-shoulder-coder-plan.md)
 - [Current implementation audit](docs/current-system-audit.md)
