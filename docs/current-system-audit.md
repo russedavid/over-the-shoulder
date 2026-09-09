@@ -1,4 +1,6 @@
-# Current implementation audit
+# Pre-overhaul implementation audit
+
+This document describes the preserved baseline, before the unified application replaced it. See [implementation.md](implementation.md) for the current code and verification boundaries.
 
 Inspected September 8, 2026. Host: macOS 15.6.1. Installed Codex CLI: 0.153.2. This is a source inspection and syntax check; the application, capture streams, and model calls were not started.
 
