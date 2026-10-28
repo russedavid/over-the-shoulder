@@ -30,6 +30,8 @@ Use **Open task session…** or **Resume last saved task** to restore work. Rest
 
 The app records local metadata for requests, providers, versions, timing, usage when supplied, accepted/discarded results, inspection steps, and explicit useful/needs-work feedback. Raw context, code, audio, images, and credentials are not serialized into that stream. Generation identity includes the source-code hash, not just a possibly dirty Git commit.
 
+When operational diagnostics are enabled, a UI heartbeat also runs during mouse tracking. If it stops advancing for five seconds, a background monitor saves Python thread stacks under `~/Library/Application Support/Over The Shoulder Coder/diagnostics/ui-stalls`. Only the latest three reports are kept. They contain stack locations and timing, not local variable values, captured content, or credentials. A report can show where the UI was stuck before a manual interruption; it is diagnostic evidence, not automatic recovery.
+
 ```sh
 python ots.py ops
 python ots.py ops --output /tmp/otsc-operations.html

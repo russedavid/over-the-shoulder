@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import AppKit as A
 import objc
-from Foundation import NSMakeRect, NSObject, NSTimer
+from Foundation import NSMakeRect, NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 from PyObjCTools import AppHelper
 
 from otsc.capture import AudioCapture, ScreenCapture, UnchangedScreen
@@ -207,7 +207,27 @@ class Controller(NSObject):
         if not self.demo and not getattr(options, "disable_midi", False):
             self.midi = MidiInput(self.events)
             self.midi.start()
+        self.configure_ui_watchdog()
         return self
+
+    @objc.python_method
+    def configure_ui_watchdog(self):
+        from otsc.ui_health import UIWatchdog
+
+        if getattr(self, "ui_heartbeat_timer", None):
+            self.ui_heartbeat_timer.invalidate()
+        if getattr(self, "ui_watchdog", None):
+            self.ui_watchdog.close()
+        self.ui_watchdog = UIWatchdog(self.trace) if not self.demo and self.trace.enabled else None
+        self.ui_heartbeat_timer = None
+        if self.ui_watchdog:
+            self.ui_heartbeat_timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
+                .5, self, "uiHeartbeat:", None, True)
+            NSRunLoop.mainRunLoop().addTimer_forMode_(self.ui_heartbeat_timer, NSRunLoopCommonModes)
+
+    def uiHeartbeat_(self, timer):
+        if not self.closed and self.ui_watchdog:
+            self.ui_watchdog.heartbeat()
 
     @objc.python_method
     def get_provider(self, lane):
@@ -480,6 +500,7 @@ class Controller(NSObject):
         self.controls["capture_window"].setTitle_("Capture window")
         self.notice_text = ""
         self.trace.enabled = settings.operational_metadata and not self.demo
+        self.configure_ui_watchdog()
         self.coordinator.hourly_limit = settings.hourly_requests
         self.coordinator.cancel()
         self.image_worker.cancel()
@@ -1806,6 +1827,7 @@ class Controller(NSObject):
         self.artifact_context = None
         self.body.setSelectedRange_((0, 0))
         self.demo = True
+        self.configure_ui_watchdog()
         self.context.set_repo("")
         self.coordinator.current = self.coordinator.pending = None
         self.coordinator.pinned = False
@@ -1834,6 +1856,10 @@ class Controller(NSObject):
         if self.closed:
             return
         self.closed = True
+        if getattr(self, "ui_heartbeat_timer", None):
+            self.ui_heartbeat_timer.invalidate()
+        if getattr(self, "ui_watchdog", None):
+            self.ui_watchdog.close()
         self.pause()
         self.checkpoint_if_enabled(force=True)
         self.timer.invalidate()

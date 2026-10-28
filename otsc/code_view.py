@@ -1,5 +1,7 @@
 """Selectable AppKit code/diff text with a separate source-line gutter."""
 
+from bisect import bisect_left, bisect_right
+
 import AppKit as A
 import objc
 from Foundation import NSMakeRect, NSNotificationCenter
@@ -33,32 +35,65 @@ class CodeTextView(A.NSTextView):
         A.NSRectFillUsingOperation(rect, A.NSCompositingOperationCopy)
         if overlay:
             return
-        for row, bounds in self.row_rects():
+        for row, bounds in self.visible_row_rects():
             if row.kind in {"add", "remove"}:
                 color("e6f3e8" if row.kind == "add" else "fbe8e7").setFill()
                 A.NSRectFill(NSMakeRect(0, bounds.origin.y, self.bounds().size.width, bounds.size.height))
 
     @objc.python_method
-    def row_rects(self):
+    def row_rects(self, row_slice=None):
         document = getattr(self, "code_document", None)
         if not document or not self.textStorage().length():
             return []
         layout, container = self.layoutManager(), self.textContainer()
-        layout.ensureLayoutForTextContainer_(container)
-        result = []
+        if row_slice is None:
+            layout.ensureLayoutForTextContainer_(container)
         inset = self.textContainerInset()
-        for row, (start, length) in zip(document.rows, self.row_ranges, strict=True):
+        geometry_key = (getattr(self, "document_signature", None), container.containerSize().width, inset.width, inset.height)
+        if getattr(self, "row_geometry_key", None) != geometry_key:
+            self.row_geometry_key = geometry_key
+            self.row_geometry = {}
+        start_row, end_row = row_slice if row_slice is not None else (0, len(document.rows))
+        result = []
+        for index in range(start_row, end_row):
+            row = document.rows[index]
+            start, length = self.row_ranges[index]
+            if index in self.row_geometry:
+                result.append((row, self.row_geometry[index]))
+                continue
             if start == self.textStorage().length() and not row.text:
                 bounds = layout.extraLineFragmentRect()
-                result.append((row, NSMakeRect(inset.width, bounds.origin.y + inset.height, 0, max(17, bounds.size.height))))
+                rect = NSMakeRect(inset.width, bounds.origin.y + inset.height, 0, max(17, bounds.size.height))
+            elif start >= self.textStorage().length():
                 continue
-            if start >= self.textStorage().length():
-                continue
-            glyphs, _ = layout.glyphRangeForCharacterRange_actualCharacterRange_((start, max(1, length)), None)
-            bounds = layout.boundingRectForGlyphRange_inTextContainer_(glyphs, container)
-            result.append((row, NSMakeRect(bounds.origin.x + inset.width, bounds.origin.y + inset.height,
-                                          bounds.size.width, max(bounds.size.height, 17))))
+            else:
+                glyphs, _ = layout.glyphRangeForCharacterRange_actualCharacterRange_((start, max(1, length)), None)
+                bounds = layout.boundingRectForGlyphRange_inTextContainer_(glyphs, container)
+                rect = NSMakeRect(bounds.origin.x + inset.width, bounds.origin.y + inset.height,
+                                  bounds.size.width, max(bounds.size.height, 17))
+            self.row_geometry[index] = rect
+            result.append((row, rect))
         return result
+
+    @objc.python_method
+    def visible_row_rects(self):
+        document = getattr(self, "code_document", None)
+        if not document or not document.rows or not self.textStorage().length():
+            return []
+        scroll = self.enclosingScrollView()
+        if scroll is None:
+            return self.row_rects()
+        visible = scroll.documentVisibleRect()
+        origin = self.textContainerOrigin()
+        rect = NSMakeRect(max(0, visible.origin.x - origin.x), max(0, visible.origin.y - origin.y),
+                          visible.size.width, visible.size.height)
+        layout, container = self.layoutManager(), self.textContainer()
+        layout.ensureLayoutForBoundingRect_inTextContainer_(rect, container)
+        glyphs = layout.glyphRangeForBoundingRect_inTextContainer_(rect, container)
+        characters, _ = layout.characterRangeForGlyphRange_actualGlyphRange_(glyphs, None)
+        start = max(0, bisect_right(self.row_character_starts, characters.location) - 1)
+        end = min(len(document.rows), bisect_left(self.row_character_starts, characters.location + characters.length) + 1)
+        return self.row_rects((start, end))
 
     @objc.python_method
     def set_document(self, document, language, path):
@@ -66,6 +101,7 @@ class CodeTextView(A.NSTextView):
         if getattr(self, "document_signature", None) == signature:
             return
         self.document_signature = signature
+        self.row_geometry_key = None
         selection = self.selectedRange()
         scroll = self.enclosingScrollView()
         origin = scroll.contentView().bounds().origin if scroll else None
@@ -103,7 +139,9 @@ class CodeTextView(A.NSTextView):
                 wrapped.setHeadIndent_(space * (indent + (2 if row.kind == "comment" else 4)))
                 rendered.addAttribute_value_range_(A.NSParagraphStyleAttributeName, wrapped, (start, end - start))
             position += len(row.text) + 1
+        self.row_character_starts = [start for start, _ in self.row_ranges]
         self.textStorage().setAttributedString_(rendered)
+        self.row_geometry_key = None
         count = self.textStorage().length()
         self.setSelectedRange_((min(selection.location, count), min(selection.length, max(0, count - selection.location))))
         if scroll:
@@ -127,7 +165,6 @@ class LineNumberRuler(A.NSRulerView):
 
     def redraw_(self, notification):
         self.setNeedsDisplay_(True)
-        self.clientView().setNeedsDisplay_(True)
 
     def drawRect_(self, rect):
         A.NSGraphicsContext.saveGraphicsState()
@@ -158,7 +195,7 @@ class LineNumberRuler(A.NSRulerView):
         paragraph = A.NSMutableParagraphStyle.alloc().init()
         paragraph.setAlignment_(A.NSTextAlignmentRight)
         font = A.NSFont.monospacedSystemFontOfSize_weight_(11, A.NSFontWeightRegular)
-        for row, bounds in text.row_rects():
+        for row, bounds in text.visible_row_rects():
             point = self.convertPoint_fromView_((0, bounds.origin.y), text)
             if point.y + bounds.size.height < 0 or point.y > self.bounds().size.height:
                 continue
@@ -174,19 +211,31 @@ class LineNumberRuler(A.NSRulerView):
 
 class CodeScrollView(A.NSScrollView):
     def tile(self):
-        objc.super(CodeScrollView, self).tile()
-        ruler = self.verticalRulerView()
-        document = self.documentView()
-        if not self.rulersVisible() or ruler is None or document is None:
+        if getattr(self, "tiling", False):
             return
-        # AppKit may tile rulers as overlays even with zero content insets.
-        # Reserve their actual width so source text never sits underneath them.
-        clip = self.contentView()
-        frame = clip.frame()
-        left = max(frame.origin.x, ruler.frame().origin.x + ruler.frame().size.width)
-        width = max(1, frame.size.width - (left - frame.origin.x))
-        clip.setFrame_(NSMakeRect(left, frame.origin.y, width, frame.size.height))
-        document.setFrameSize_((width, max(document.frame().size.height, frame.size.height)))
+        self.tiling = True
+        try:
+            objc.super(CodeScrollView, self).tile()
+            ruler = self.verticalRulerView()
+            document = self.documentView()
+            if not self.rulersVisible() or ruler is None or document is None:
+                return
+            # Reserve the gutter without repeatedly invalidating TextKit layout.
+            # TextKit owns document height; its minimum follows the viewport.
+            clip = self.contentView()
+            frame = clip.frame()
+            left = max(frame.origin.x, ruler.frame().origin.x + ruler.frame().size.width)
+            width = max(1, frame.size.width - (left - frame.origin.x))
+            if abs(left - frame.origin.x) > .01 or abs(width - frame.size.width) > .01:
+                clip.setFrame_(NSMakeRect(left, frame.origin.y, width, frame.size.height))
+            minimum = document.minSize()
+            if abs(minimum.height - frame.size.height) > .01:
+                document.setMinSize_((minimum.width, frame.size.height))
+            size = document.frame().size
+            if abs(size.width - width) > .01 or size.height < frame.size.height:
+                document.setFrameSize_((width, max(size.height, frame.size.height)))
+        finally:
+            self.tiling = False
 
 
 def code_scroll(parent):

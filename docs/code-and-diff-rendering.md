@@ -22,6 +22,8 @@ The renderer uses [Pygments' token-position API](https://pygments.org/docs/api/)
 
 The UI uses an AppKit text view and [a separate ruler](https://developer.apple.com/documentation/appkit/nsrulerview) for line numbers. It explicitly reserves gutter space instead of relying on [overlay content insets](https://developer.apple.com/documentation/appkit/nsclipview/contentinsets). Background drawing is clipped to the pane. In click-through mode the backgrounds remain transparent while source text, line numbers, and change markers stay opaque.
 
+Scrolling lays out and draws only the visible code rows and reuses their geometry until the document or text width changes. Moving the viewport redraws the ruler without invalidating the entire text document. Gutter layout avoids reentrant resizing and leaves text height to TextKit, with a minimum matching the viewport. These rules apply to mouse-wheel scrolling and programmatic paging alike.
+
 ## Baseline authority and persistence
 
 For a connected project, the baseline is the exact verified file from the request snapshot. For screen-derived work, it is one literal, source-backed observed excerpt. A unique cached excerpt can be reused without forcing the model to re-emit it; the host adds that baseline's evidence IDs to the proposal. Conflicting/disjoint cached fragments are not guessed into a complete file.
