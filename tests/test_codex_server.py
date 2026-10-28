@@ -27,7 +27,7 @@ class FakeServer(CodexServer):
             self.proc = object()
             self.directory = SimpleNamespace(name="/tmp/otsc-empty-snapshot")
 
-    def close(self, identity=None):
+    def close(self, identity=None, *, wait=True):
         if identity is None or identity == self.identity:
             self.closes += 1
             self.proc = None

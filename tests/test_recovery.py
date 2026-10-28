@@ -9,12 +9,37 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from otsc.context import ContextStore
-from otsc.recovery import HeartbeatDeadline, RecoveryWriter, load_placement, load_recovery, supervise
+from otsc.recovery import (
+    HeartbeatDeadline,
+    RecoveryWriter,
+    load_placement,
+    load_recovery,
+    retain_finished_run,
+    supervise,
+)
 from otsc.sessions import checkpoint
 from otsc.window_state import ViewCheckpoint, WindowPlacement, fitted_frame
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_finished_runs_keep_three_reviewable_checkpoints_and_preserve_active_runs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            active = root / "active"
+            active.mkdir()
+            (active / "current.json").write_text("active session")
+            for number in range(4):
+                directory = root / str(number)
+                writer = RecoveryWriter(directory, storage=root)
+                writer.submit(document=self.document(f"Finished task {number}"))
+                writer.close()
+                retain_finished_run(directory, clean_exit=True)
+                time.sleep(.01)
+            self.assertFalse((root / "0").exists())
+            self.assertTrue(active.exists())
+            self.assertEqual(load_recovery(root / "3").context.goal, "Finished task 3")
+            self.assertEqual(len(list(root.glob("*/finished.json"))), 3)
+
     def document(self, goal="A synthetic task"):
         context = ContextStore()
         context.set_goal(goal)

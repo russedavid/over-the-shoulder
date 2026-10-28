@@ -27,6 +27,73 @@ DISABLED_FEATURES = (
     "image_generation", "tool_search", "request_permissions_tool", "shell_snapshot",
 )
 
+MAX_EVENT_BYTES = 32 * 1024 * 1024
+LARGE_EVENT_BYTES = 2_000_000
+_cleanup_threads = []
+_cleanup_lock = threading.Lock()
+
+
+def terminate_process(proc):
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def release_process(proc, stderr, directory):
+    """Run after detaching the transport; never hold its state lock during I/O."""
+    if proc:
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=2)
+        for stream in (proc.stdin, proc.stdout):
+            if stream:
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+    if stderr:
+        stderr.close()
+    if directory:
+        directory.cleanup()
+
+
+def read_events(proc, messages):
+    try:
+        while True:
+            # Images can be echoed in userMessage items. Bound the transport
+            # frame separately from the much smaller generated-answer limit.
+            line = proc.stdout.readline(MAX_EVENT_BYTES + 1)
+            if not line:
+                break
+            if len(line) > MAX_EVENT_BYTES:
+                raise RuntimeError(f"Codex streaming event exceeded {MAX_EVENT_BYTES} bytes")
+            message = json.loads(line)
+            if not isinstance(message, dict):
+                raise ValueError("Expected a protocol object")
+            if len(line) > LARGE_EVENT_BYTES:
+                params = message.get("params", {})
+                item = params.get("item", {}) if isinstance(params, dict) else {}
+                messages.put({"method": "otsc/largeEvent", "params": {
+                    "event_bytes": len(line), "event_method": str(message.get("method", "response"))[:100],
+                    "item_type": str(item.get("type", ""))[:80] if isinstance(item, dict) else "",
+                }})
+            messages.put(message)
+    except (OSError, ValueError, RuntimeError) as error:
+        reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        messages.put(RuntimeError("Codex streaming connection failed: " + reason))
+        # A dead reader can leave the child blocked on stdout and the request
+        # writer blocked on stdin. Release both pipes immediately.
+        terminate_process(proc)
+    finally:
+        messages.put(RuntimeError("Codex streaming process disconnected"))
+
 
 def server_command(executable):
     command = [executable, "app-server", "--listen", "stdio://", "--strict-config"]
@@ -51,6 +118,7 @@ class CodexServer:
     def __init__(self):
         self.lock = threading.Lock()
         self.state_lock = threading.RLock()
+        self.write_lock = threading.Lock()
         self.proc = None
         self.directory = None
         self.stderr = None
@@ -58,38 +126,38 @@ class CodexServer:
         self.identity = None
         self.serial = 0
 
-    def close(self, identity=None):
+    def close(self, identity=None, *, wait=True):
         with self.state_lock:
             if identity is not None and self.identity != identity:
                 return
             proc, self.proc = self.proc, None
+            stderr, self.stderr = self.stderr, None
+            directory, self.directory = self.directory, None
             self.identity = None
-            if proc:
-                if proc.poll() is None:
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                        proc.wait(timeout=2)
-                    except ProcessLookupError:
-                        pass
-                for stream in (proc.stdin, proc.stdout):
-                    if stream:
-                        stream.close()
-            if self.stderr:
-                self.stderr.close()
-                self.stderr = None
-            if self.directory:
-                self.directory.cleanup()
-                self.directory = None
+        terminate_process(proc)
+        if not (proc or stderr or directory):
+            return
+        if wait:
+            release_process(proc, stderr, directory)
+        else:
+            worker = threading.Thread(target=release_process, args=(proc, stderr, directory),
+                                      name="otsc-codex-cleanup", daemon=True)
+            with _cleanup_lock:
+                _cleanup_threads[:] = [thread for thread in _cleanup_threads if thread.is_alive()]
+                worker.start()
+                _cleanup_threads.append(worker)
 
     def _send(self, message):
-        with self.state_lock:
-            if self.proc is None or self.proc.poll() is not None:
-                raise RuntimeError("Codex streaming process is not running")
-            self.proc.stdin.write(json.dumps(message) + "\n")
-            self.proc.stdin.flush()
+        payload = (json.dumps(message) + "\n").encode()
+        with self.write_lock:
+            with self.state_lock:
+                proc = self.proc
+                if proc is None or proc.poll() is not None:
+                    raise RuntimeError("Codex streaming process is not running")
+            # Cancellation must be able to detach/terminate this process even
+            # when a large request fills its input pipe.
+            proc.stdin.write(payload)
+            proc.stdin.flush()
 
     def _next(self, token, deadline):
         while True:
@@ -130,22 +198,11 @@ class CodexServer:
         self.stderr = tempfile.TemporaryFile(mode="w+")
         self.messages = queue.Queue()
         self.proc = subprocess.Popen(server_command(executable), cwd=self.directory.name, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=self.stderr, text=True,
+                                     stdout=subprocess.PIPE, stderr=self.stderr,
                                      env=child_environment(), start_new_session=True)
         proc, messages = self.proc, self.messages
 
-        def read():
-            try:
-                for line in proc.stdout:
-                    if len(line) > 2_000_000:
-                        raise RuntimeError("Codex streaming event exceeded the size limit")
-                    messages.put(json.loads(line))
-            except (OSError, ValueError) as error:
-                messages.put(RuntimeError("Codex streaming connection failed: " + type(error).__name__))
-            finally:
-                messages.put(RuntimeError("Codex streaming process disconnected"))
-
-        threading.Thread(target=read, daemon=True, name="otsc-codex-events").start()
+        threading.Thread(target=read_events, args=(proc, messages), daemon=True, name="otsc-codex-events").start()
         self._rpc("initialize", {"clientInfo": {"name": "otsc", "version": "0.2.0"},
                                  "capabilities": {"experimentalApi": True}}, token, deadline, [])
         self._send({"method": "initialized"})
@@ -159,7 +216,7 @@ class CodexServer:
             deadline = time.monotonic() + 240
             self._start(token, deadline)
             self.identity = identity
-            token.on_cancel(lambda: self.close(identity))
+            token.on_cancel(lambda: self.close(identity, wait=False))
             config = {"features.fast_mode": choice.fast_mode}
             if choice.reasoning:
                 config["model_reasoning_effort"] = choice.reasoning
@@ -195,6 +252,9 @@ class CodexServer:
                 if params.get("threadId") != thread or params.get("turnId", turn) != turn:
                     continue
                 method = event.get("method")
+                if method == "otsc/largeEvent":
+                    record_progress(progress, "provider_large_event", **params)
+                    continue
                 if method in {"item/started", "item/completed"}:
                     item = params.get("item", {})
                     if item.get("type") not in {"userMessage", "agentMessage", "reasoning", "plan", "contextCompaction"}:
@@ -248,9 +308,15 @@ def server_for(lane):
 
 def close_servers():
     with _servers_lock:
-        for server in _servers.values():
-            server.close()
+        servers = list(_servers.values())
         _servers.clear()
+    for server in servers:
+        server.close(wait=False)
+    with _cleanup_lock:
+        pending = list(_cleanup_threads)
+    deadline = time.monotonic() + 3
+    for worker in pending:
+        worker.join(timeout=max(0, deadline - time.monotonic()))
 
 
 atexit.register(close_servers)

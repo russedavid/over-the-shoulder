@@ -1882,6 +1882,8 @@ class Controller(NSObject):
             save_settings(self.settings)
 
     def quit_(self, sender):
+        if self.closed:
+            return
         self.shutdown()
         A.NSApp.terminate_(None)
 

@@ -14,6 +14,9 @@ from pathlib import Path
 from otsc.privacy import app_directory, private_directory, redact
 
 FIELDS = {
+    "event_bytes",
+    "event_method",
+    "item_type",
     "request_id",
     "session_id",
     "revision",
