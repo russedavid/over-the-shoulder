@@ -13,12 +13,13 @@ from otsc.models import Artifact, Assistance, ContextItem, Observation, Observed
 from otsc.output_browser import BrowserState
 from otsc.output_history import MAX_OUTPUTS, OutputSnapshot
 from otsc.privacy import app_directory, atomic_private_write, redact
+from otsc.window_state import ViewCheckpoint
 
 MAX_CHECKPOINT_BYTES = 8_000_000
 
 
 class ContextCheckpoint(Record):
-    goal: str = Field(max_length=10000)
+    goal: str = Field(max_length=200_000)
     project_hint: str = Field(max_length=2000)
     observations: list[Observation] = Field(max_length=1000)
     files: dict[str, list[ObservedFile]]
@@ -51,6 +52,7 @@ class SessionDocument(Record):
     selected_output_id: str | None = None
     output_browser: BrowserState | None = None
     debug_mode: bool = False
+    view: ViewCheckpoint | None = None
 
 
 def checkpoint(context, coordinator, *, displayed_artifacts=(), selected_id="", selected_view="Artifact", output_history=None,
@@ -107,15 +109,15 @@ def save_session(document, path=None):
     return target
 
 
-def load_session(path):
+def load_session(path, *, max_bytes=MAX_CHECKPOINT_BYTES):
     path = Path(path)
-    if path.stat().st_size > MAX_CHECKPOINT_BYTES:
-        raise ValueError("Session file exceeds the 8 MB limit")
+    if path.stat().st_size > max_bytes:
+        raise ValueError("Session file exceeds the checkpoint limit")
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, "rb") as stream:
-        data = stream.read(MAX_CHECKPOINT_BYTES + 1)
-    if len(data) > MAX_CHECKPOINT_BYTES:
-        raise ValueError("Session file exceeds the 8 MB limit")
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Session file exceeds the checkpoint limit")
     document = SessionDocument.model_validate_json(data)
     if len(document.context.files) > 60 or any(len(items) > 8 for items in document.context.files.values()):
         raise ValueError("Session contains too many observed file versions")
