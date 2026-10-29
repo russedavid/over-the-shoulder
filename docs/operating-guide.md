@@ -20,7 +20,7 @@ The **Comments** checkbox renders notes as normal source comments. A **Changes**
 
 **Task details…** records explicit constraints and decisions, one per line. Those fields are maintained by the user; model suggestions do not update them automatically.
 
-**Save task session** creates a local checkpoint. **Remember sessions locally** enables periodic per-session checkpoints. Both save task text, observed fragments, proposals, and history; neither stores raw screenshots/audio, provider credentials, or a running capture state. Memory is off by default.
+**Save task session** creates a local checkpoint. **Remember sessions locally** is on by default and saves periodic per-session checkpoints. It also appends accepted speech, OCR text, typed context, and published outputs to `sessions/session-<id>.jsonl`, independently of the five-minute live context window and the bounded visible output history. The archive keeps timestamps, speaker/channel attribution, and source IDs. Files are private to the local user and remain until explicit deletion. Raw screenshots/audio, provider credentials, and running capture state are excluded. Checkpoint serialization and archive disk writes run in a background thread; storage failures appear in the app.
 
 Use **Open task session…** or **Resume last saved task** to restore work. Restore creates a new session identity, cancels old jobs, and leaves capture paused. A project path in the file is a hint, not new permission to read it. Saved proposals retain their original base metadata and are labeled as saved. Refresh or reconnect the selected project to compare with current files.
 

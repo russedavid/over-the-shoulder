@@ -56,6 +56,7 @@ from otsc.privacy import private_write, redact
 from otsc.providers import provider_for
 from otsc.quick import QuickProvider
 from otsc.scheduler import Cancellation, Cancelled, Coordinator
+from otsc.session_archive import SessionArchive
 from otsc.sessions import checkpoint, load_session, restore_context, save_session
 from otsc.settings import Credentials, Settings, load_settings, save_settings
 from otsc.task_details import TaskDetails
@@ -126,7 +127,8 @@ class Controller(NSObject):
             self.settings = Settings()
             self.settings_error = "Settings could not be loaded: " + redact(str(error))[:240]
         self.credentials = Credentials()
-        self.context = ContextStore()
+        self.session_archive = SessionArchive() if not self.demo and self.settings.local_session_memory else None
+        self.context = ContextStore(observation_sink=self.store_observation)
         self.context.set_goal(self.settings.goal)
         self.context.set_repo(self.settings.project_folder)
         self.events = queue.Queue()
@@ -137,7 +139,7 @@ class Controller(NSObject):
         self.coordinator = Coordinator(
             self.context, self.get_provider, hourly_limit=self.settings.hourly_requests, trace=self.trace, independent_quick=True
         )
-        self.output_history = OutputHistory()
+        self.output_history = OutputHistory(on_append=self.store_output)
         self.browser = OutputBrowser()
         self.debug_mode = False
         self.composer_open = False
@@ -209,6 +211,29 @@ class Controller(NSObject):
             self.midi.start()
         self.configure_ui_watchdog()
         return self
+
+    @objc.python_method
+    def store_observation(self, session_id, observation):
+        if self.session_archive and not self.demo and self.settings.local_session_memory:
+            self.session_archive.observation(session_id, observation)
+
+    @objc.python_method
+    def store_output(self, output):
+        if self.session_archive and not self.demo and self.settings.local_session_memory:
+            self.session_archive.output(output)
+
+    @objc.python_method
+    def configure_session_storage(self):
+        enabled = not self.demo and self.settings.local_session_memory
+        if not enabled and self.session_archive:
+            self.session_archive.close()
+            self.session_archive = None
+        elif enabled and self.session_archive is None:
+            self.session_archive = SessionArchive()
+            for observation in self.context.observations:
+                self.store_observation(self.context.session_id, observation)
+            for output in self.output_history.entries:
+                self.store_output(output)
 
     @objc.python_method
     def configure_ui_watchdog(self):
@@ -497,6 +522,7 @@ class Controller(NSObject):
             self.capture_selector.dispose()
             self.capture_selector = None
         self.settings = settings
+        self.configure_session_storage()
         self.controls["capture_window"].setTitle_("Capture window")
         self.notice_text = ""
         self.trace.enabled = settings.operational_metadata and not self.demo
@@ -1431,7 +1457,9 @@ class Controller(NSObject):
     def resumeLastSession_(self, sender):
         from otsc.privacy import app_directory
 
-        paths = [p for p in (app_directory() / "sessions").glob("*.json") if not p.is_symlink()]
+        active_checkpoint = "autosave-" + self.context.session_id + ".json"
+        paths = [p for p in (app_directory() / "sessions").glob("*.json")
+                 if not p.is_symlink() and p.name != active_checkpoint]
         if not paths:
             self.status.setStringValue_("No saved task session is available yet.")
             return
@@ -1445,6 +1473,11 @@ class Controller(NSObject):
         authorized = self.context.repo_root
         self.pause()
         self.context = restore_context(document, authorized_project=authorized)
+        self.context.observation_sink = self.store_observation
+        if self.session_archive and not self.demo and self.settings.local_session_memory:
+            self.session_archive.record(self.context.session_id, "restored_session", {"saved_at": document.saved_at})
+            for observation in self.context.observations:
+                self.store_observation(self.context.session_id, observation)
         self.image_worker.cancel()
         self.coordinator.context = self.context
         self.context_builder.context = self.context
@@ -1506,6 +1539,7 @@ class Controller(NSObject):
 
     def toggleSessionMemory_(self, sender):
         self.settings.local_session_memory = not self.settings.local_session_memory
+        self.configure_session_storage()
         self.memory_menu_item.setState_(int(self.settings.local_session_memory))
         if not self.demo:
             save_settings(self.settings)
@@ -1539,9 +1573,12 @@ class Controller(NSObject):
             return
         from otsc.privacy import app_directory
 
+        if self.session_archive:
+            self.session_archive.close()
+            self.session_archive = None
         directory = app_directory() / "sessions"
         removed = 0
-        for pattern in ("task-*.json", "autosave-*.json", "autosave.json"):
+        for pattern in ("task-*.json", "autosave-*.json", "autosave.json", "session-*.jsonl"):
             for path in directory.glob(pattern):
                 path.unlink(missing_ok=True)
                 removed += 1
@@ -1555,8 +1592,16 @@ class Controller(NSObject):
     def checkpoint_if_enabled(self, force=False):
         if self.demo or not self.settings.local_session_memory:
             return
+        if self.session_archive and self.session_archive.error:
+            message = self.session_archive.error
+            if self.notice_text != message:
+                self.notice_text = message
+                self.relayout()
         if not force and time.monotonic() - self.checkpoint_at < 2:
             return
+        # Throttle unchanged-state checks too: hashing the entire browser history
+        # every 100 ms can be expensive even when there is nothing to save.
+        self.checkpoint_at = time.monotonic()
         current = self.coordinator.current
         signature = (
             self.context.session_id,
@@ -1566,17 +1611,15 @@ class Controller(NSObject):
             self.debug_mode,
             self.selected_id,
         )
-        if signature == self.checkpoint_signature:
+        if not force and signature == self.checkpoint_signature:
             return
-        from otsc.privacy import app_directory
-
         try:
-            save_session(
-                self.make_checkpoint(), app_directory() / "sessions" / ("autosave-" + self.context.session_id + ".json")
-            )
-            self.checkpoint_signature = signature
+            if self.session_archive and self.session_archive.checkpoint(self.context.session_id, self.make_checkpoint()):
+                self.checkpoint_signature = signature
         except (ValueError, OSError):
             self.trace.record("checkpoint_error", error_type="StorageError")
+            self.notice_text = "The session checkpoint could not be saved. Check available disk space."
+            self.relayout()
         self.checkpoint_at = time.monotonic()
 
     def markUseful_(self, sender):
@@ -1827,6 +1870,7 @@ class Controller(NSObject):
         self.artifact_context = None
         self.body.setSelectedRange_((0, 0))
         self.demo = True
+        self.configure_session_storage()
         self.configure_ui_watchdog()
         self.context.set_repo("")
         self.coordinator.current = self.coordinator.pending = None
@@ -1868,6 +1912,9 @@ class Controller(NSObject):
         self.image_worker.close()
         if self.midi:
             self.midi.close()
+        if self.session_archive:
+            self.session_archive.record(self.context.session_id, "session_closed", {})
+            self.session_archive.close()
         self.screen.close()
         from otsc.codex_server import close_servers
 

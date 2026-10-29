@@ -115,6 +115,7 @@ class ContextStore:
     previous_answer: str = "{}"
     task_plan: str = "{}"
     clock: Callable[[], float] = field(default=time.time, repr=False)
+    observation_sink: Callable | None = field(default=None, repr=False)
     _screen_fingerprint: str = ""
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
@@ -170,7 +171,7 @@ class ContextStore:
             return True
 
     def add(self, kind, text, channel, speaker="not_applicable", *, image_path="", at=None,
-            confidence="direct", reading=None, keep_repeats=False, interrupting=False):
+            confidence="direct", reading=None, keep_repeats=False, interrupting=False, observation_id=""):
         text = redact(text).strip()
         if not text and reading is None:
             return None
@@ -197,7 +198,7 @@ class ContextStore:
                 ):
                     return None
             observation = Observation(
-                id="obs-" + uuid4().hex[:12],
+                id=observation_id or "obs-" + uuid4().hex[:12],
                 kind=kind,
                 text=text[:45000] if kind == "screen" else text[:10000],
                 channel=channel,
@@ -208,6 +209,8 @@ class ContextStore:
                 reading=ScreenReading.model_validate(reading) if reading is not None else None,
             )
             self.observations.append(observation)
+            if self.observation_sink:
+                self.observation_sink(self.session_id, observation)
             cutoff = max(o.at for o in self.observations) - 300
             self.observations = [o for o in self.observations if o.kind not in {"speech", "screen"} or o.at >= cutoff]
             self.observations = self.observations[-1000:]

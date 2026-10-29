@@ -15,7 +15,7 @@ from otsc.output_history import MAX_OUTPUTS, OutputSnapshot
 from otsc.privacy import app_directory, atomic_private_write, redact
 from otsc.window_state import ViewCheckpoint
 
-MAX_CHECKPOINT_BYTES = 8_000_000
+MAX_CHECKPOINT_BYTES = 64_000_000
 
 
 class ContextCheckpoint(Record):
@@ -104,7 +104,7 @@ def save_session(document, path=None):
     # Field-level content was already redacted at intake. Preserve code/annotations
     # exactly instead of running a JSON-breaking regex across the serialized object.
     if len(payload.encode()) > MAX_CHECKPOINT_BYTES:
-        raise ValueError("This session exceeds the 8 MB checkpoint limit")
+        raise ValueError("This session exceeds the 64 MB checkpoint limit")
     atomic_private_write(target, payload)
     return target
 

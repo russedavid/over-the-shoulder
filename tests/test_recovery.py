@@ -22,7 +22,7 @@ from otsc.window_state import ViewCheckpoint, WindowPlacement, fitted_frame
 
 
 class RecoveryTests(unittest.TestCase):
-    def test_finished_runs_keep_three_reviewable_checkpoints_and_preserve_active_runs(self):
+    def test_finished_runs_are_kept_until_explicit_deletion(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             active = root / "active"
@@ -35,10 +35,10 @@ class RecoveryTests(unittest.TestCase):
                 writer.close()
                 retain_finished_run(directory, clean_exit=True)
                 time.sleep(.01)
-            self.assertFalse((root / "0").exists())
+            self.assertEqual(load_recovery(root / "0").context.goal, "Finished task 0")
             self.assertTrue(active.exists())
             self.assertEqual(load_recovery(root / "3").context.goal, "Finished task 3")
-            self.assertEqual(len(list(root.glob("*/finished.json"))), 3)
+            self.assertEqual(len(list(root.glob("*/finished.json"))), 4)
 
     def document(self, goal="A synthetic task"):
         context = ContextStore()
@@ -117,7 +117,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertEqual(marker.read_text(), "recovered")
             self.assertLess(time.monotonic() - started, 4)
-            self.assertFalse((root / "run").exists())
+            self.assertTrue((root / "run" / "finished.json").exists())
 
     @unittest.skipUnless(os.name == "posix", "Signal and restart integration")
     def test_repeated_crashes_are_bounded_and_interrupt_does_not_restart(self):

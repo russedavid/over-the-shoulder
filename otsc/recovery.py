@@ -3,7 +3,6 @@
 import json
 import os
 import select
-import shutil
 import signal
 import subprocess
 import sys
@@ -19,24 +18,15 @@ from otsc.window_state import WindowPlacement
 RECOVERY_LIMIT = 64_000_000
 STALL_SECONDS = 20.0
 STARTUP_SECONDS = 60.0
-COMPLETED_RUNS = 3
 
 
 def retain_finished_run(directory, *, clean_exit):
-    """Keep a bounded post-session review history without touching active runs."""
+    """Mark completion. Saved runs are removed only by an explicit delete action."""
     directory = Path(directory)
-    if clean_exit and not any((directory / name).exists() for name in ("current.json", "previous.json")):
-        shutil.rmtree(directory, ignore_errors=True)
-        return
     try:
         atomic_private_write(directory / "finished.json", json.dumps({"at": time.time(), "clean_exit": clean_exit}))
-        completed = sorted((path for path in directory.parent.glob("*/finished.json") if not path.is_symlink()),
-                           key=lambda path: path.stat().st_mtime, reverse=True)
-        for marker in completed[COMPLETED_RUNS:]:
-            if not marker.parent.is_symlink():
-                shutil.rmtree(marker.parent)
     except OSError:
-        pass  # Retention failure must not remove the most recent checkpoint.
+        pass  # A marker failure must not remove the checkpoint.
 
 
 def load_recovery(directory):

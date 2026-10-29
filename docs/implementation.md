@@ -71,7 +71,7 @@ The overhaul is implemented as one Python/PyObjC/AppKit application. The pre-ove
 | Legacy native diagrams and SVG | `otsc/diagram.py` |
 | Channel-1 keypad bindings and controller reconnection | `otsc/midi.py` |
 | Synthetic interaction replay and native UI checks | `otsc/demo.py`, `otsc/native_smoke.py` |
-| Explicit task details and private, opt-in checkpoints | `otsc/task_details.py`, `otsc/sessions.py` |
+| Explicit task details, private checkpoints and session text archives | `otsc/task_details.py`, `otsc/sessions.py`, `otsc/session_archive.py` |
 | Optional bounded model-directed snapshot inspection | `otsc/inspection.py` |
 | Operational metadata, recovery checks, source review export | `otsc/telemetry.py`, `otsc/operations.py`, `otsc/release.py` |
 | Synthetic task corpus, behavioral checks, provisional semantic review | `evals/` |
@@ -104,7 +104,7 @@ Automated tests exercise source provenance, code annotation coverage, same-scree
 
 The native smoke test creates an AppKit window using synthetic responses, resizes it, checks selection and clean copy, toggles click-through, reads collaborator replies, selects an excerpt diff, checks queued audio, draws a diagram, constructs Settings, and saves/restores exact artifacts and constraints with capture paused. View renders and reports are written outside the repository. These tests use no model calls or live desktop/audio recording.
 
-Version 0.2 adds explicit task constraints/decisions, saved task sessions, metadata-only diagnostics, an optional bounded inspection loop, and a task-specific evaluation harness. Automatic session memory and inspection are off by default. Proposals retain the base hashes from their generation snapshot; loading a session cannot grant access to a new local project. A controlled recovery exercise verifies that provider failure preserves existing work and stale responses cannot replace it.
+Version 0.2 adds explicit task constraints/decisions, saved task sessions, metadata-only diagnostics, an optional bounded inspection loop, and a task-specific evaluation harness. Automatic session storage is enabled by default; model-directed inspection remains optional. The text archive saves accepted observations before live-context expiry and outputs before history trimming. Checkpoints and archives persist across exits and are removed only by explicit deletion. Proposals retain the base hashes from their generation snapshot; loading a session cannot grant access to a new local project. A controlled recovery exercise verifies that provider failure preserves existing work and stale responses cannot replace it.
 
 The expanded behavior suite has 52 passing tests. The native preservation check passes. The [evaluation findings](evaluation-results.md) report the completed development, held-out, and inspection assessments, including evaluator mistakes and the boundaries of their evidence. The CI workflow is configured for portable offline checks; it has not been run remotely.
 

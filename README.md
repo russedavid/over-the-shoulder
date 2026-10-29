@@ -159,7 +159,7 @@ The hourly assistance limit counts answer requests, not OCR, context-building, t
 
 ## Keep and inspect a task
 
-The app menu adds **Task details…** for constraints and confirmed decisions, **Save task session**, and **Open task session…**. **Remember sessions locally** enables automatic checkpoints; it is off by default. Checkpoints preserve task text, proposals, and history without raw audio, images, credentials, or a running capture state. Restoring a task pauses capture and keeps saved proposals distinct from freshly verified source.
+The app menu adds **Task details…** for constraints and confirmed decisions, **Save task session**, and **Open task session…**. **Remember sessions locally** is on by default. It saves restorable checkpoints and a separate text archive of accepted speech, OCR, typed context, and published outputs, preserving earlier discussion after it leaves the live context window. Files stay in `~/Library/Application Support/Over The Shoulder Coder/sessions/` until explicitly deleted; closing the window does not delete them. Raw audio, screenshots, and credentials are excluded. **Resume last saved task** restores the latest prior checkpoint with capture paused. **Delete saved task sessions…** removes the saved files after confirmation and disables further saving.
 
 **Inspect context before deep responses** is optional and off by default. A single model can choose a few read-only operations on the already supplied snapshot before producing the normal deep response. The app enforces three inspection steps and a 30-second inspection budget. See the [operating guide](docs/operating-guide.md) for controls, storage, recovery, and deletion.
 

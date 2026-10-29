@@ -26,8 +26,9 @@ class OutputSnapshot(Record):
 
 
 class OutputHistory:
-    def __init__(self, *, limit=MAX_OUTPUTS):
+    def __init__(self, *, limit=MAX_OUTPUTS, on_append=None):
         self.limit = limit
+        self.on_append = on_append
         self.entries = []
         self.frozen = False
         self.selected_id = None
@@ -75,6 +76,8 @@ class OutputHistory:
             session_id=session_id, goal=goal, lane=lane, at=time.time() if at is None else at,
         )
         self.entries.append(item)
+        if self.on_append:
+            self.on_append(item)
         self._trim()
         return item
 

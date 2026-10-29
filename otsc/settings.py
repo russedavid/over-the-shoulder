@@ -108,7 +108,7 @@ class Settings(BaseModel):
     window_bounds: tuple[int, int, int, int] = (120, 100, 1050, 800)
     goal: str = ""
     project_folder: str = ""
-    local_session_memory: bool = False
+    local_session_memory: bool = True
     operational_metadata: bool = True
     inspection_enabled: bool = False
 
