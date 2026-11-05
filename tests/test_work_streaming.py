@@ -1,0 +1,97 @@
+import itertools
+import json
+import unittest
+from unittest.mock import patch
+
+from otsc.context import ContextStore
+from otsc.planning import TaskPlan, WorkProgress
+
+
+def example_plan(source, presentation="code"):
+    return TaskPlan(task="Produce the requested work", approach="Produce one concise deliverable.",
+                    instructions=["Keep the requested interface."], outputs=[{
+                        "key": "implementation", "label": "Implementation", "purpose": "Solve the current task.",
+                        "instructions": "Provide the requested work.", "presentation": presentation, "data_schema": "",
+                    }], assumptions=[], quality_checks=["Respect the input contract."], source_ids=[source])
+
+
+class RecordingProgress:
+    def __init__(self):
+        self.messages, self.events = [], []
+
+    def __call__(self, message):
+        self.messages.append(message)
+
+    def record(self, event, **fields):
+        self.events.append((event, fields))
+
+
+class WorkStreamingTests(unittest.TestCase):
+    def setUp(self):
+        context = ContextStore()
+        context.set_goal("Implement the requested function.")
+        self.snapshot = context.snapshot()
+        self.source = self.snapshot.observations[0].id
+        self.plan = example_plan(self.source)
+
+    def envelope(self, content, *, sources=None, answer_needed=True, presentation="code"):
+        plan = example_plan(self.source, presentation)
+        value = json.dumps({"content": content, "language": "python", "path": "", "basis": "example",
+                            "annotations": [{"line": 1, "explanation": "Explain the source."}]}, ensure_ascii=True) if presentation == "code" else content
+        return json.dumps({"decision": {"answer_needed": answer_needed, "answer_reason": "INTERNAL PLAN REASON",
+                                        "reuse_previous": False, "reason": "INTERNAL REVIEW", "plan": plan.model_dump()},
+                           "task": "Implement a function", "summary": "DO NOT SHOW SUMMARY", "conversation": [],
+                           "outputs": [{"key": "implementation", "source_ids": sources or [self.source], "value_json": value}],
+                           "observed_files": [], "open_questions": []})
+
+    def test_combined_code_is_visible_before_annotations_or_envelope_finish(self):
+        content = 'def increment_count(count):\n    return count + 1\n'
+        wire = self.envelope(content)
+        incomplete = wire[:wire.index('annotations') - 2]
+        progress = RecordingProgress()
+        stream = WorkProgress(progress, self.snapshot)
+        with patch("otsc.planning.time.monotonic", side_effect=itertools.count()):
+            for size in range(1, len(incomplete) + 1):
+                self.assertEqual(stream.preview_parser(incomplete[:size]), "")
+        previews = [json.loads(message[12:]) for message in progress.messages]
+        self.assertTrue(previews)
+        self.assertEqual(previews[-1]["content"], content)
+        self.assertTrue(previews[-1]["complete"])
+        self.assertTrue(any(not preview["complete"] for preview in previews))
+        self.assertFalse(any("INTERNAL" in message or "DO NOT SHOW" in message for message in progress.messages))
+        self.assertEqual([event for event, _ in progress.events].count("work_content_complete"), 1)
+
+    def test_long_content_and_nested_escapes_are_not_truncated(self):
+        content = 'label = "quotation \\" and a snowman ☃ 😀"\n' + "result_count = 1\n" * 150
+        progress = RecordingProgress()
+        WorkProgress(progress, self.snapshot).preview_parser(self.envelope(content))
+        self.assertEqual(json.loads(progress.messages[-1][12:])["content"], content)
+        self.assertGreater(len(content), 1000)
+
+    def test_no_change_suppresses_output_but_unknown_sources_do_not(self):
+        for wire in [self.envelope("private draft", answer_needed=False), self.envelope("private draft", sources=["invented-source"])]:
+            progress = RecordingProgress()
+            stream = WorkProgress(progress, self.snapshot)
+            stream.preview_parser(wire)
+            if json.loads(wire)["decision"]["answer_needed"]:
+                self.assertEqual(json.loads(progress.messages[-1][12:])["content"], "private draft")
+            else:
+                self.assertEqual(progress.messages, [])
+
+    def test_text_and_arbitrary_json_values_can_stream(self):
+        for presentation, content in [("text", "First useful explanation.\nMore follows."), ("json", '{"new_specification": [1, 2, 3]}')]:
+            progress = RecordingProgress()
+            stream = WorkProgress(progress, self.snapshot)
+            stream.preview_parser(self.envelope(content, presentation=presentation))
+            self.assertEqual(json.loads(progress.messages[-1][12:])["content"], content)
+
+    def test_separate_planner_path_also_streams_code_before_annotations(self):
+        progress = RecordingProgress()
+        stream = WorkProgress(progress, self.snapshot, self.plan)
+        wire = '{"outputs":{"implementation":{"content":"def increment_count(count):\\n    return count + 1\\n",'
+        stream.preview_parser(wire)
+        self.assertEqual(json.loads(progress.messages[-1][12:])["content"], "def increment_count(count):\n    return count + 1\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,8 +26,12 @@ class SessionArchive:
         if not re.fullmatch(r"[0-9a-f]{32}", session_id):
             self.error = "Invalid session identifier"
             return
-        payload = json.dumps({"version": 1, "at": time.time(), "event": event,
-                              "session_id": session_id, "data": value}, ensure_ascii=False).encode() + b"\n"
+        try:
+            payload = json.dumps({"version": 1, "at": time.time(), "event": event,
+                                  "session_id": session_id, "data": value}, ensure_ascii=True).encode() + b"\n"
+        except (ValueError, TypeError, RecursionError):
+            self.error = "A session record could not be serialized; assistance remains available"
+            return
         try:
             self.queue.put_nowait(("record", session_id, payload))
         except queue.Full:

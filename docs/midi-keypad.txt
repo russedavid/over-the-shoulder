@@ -7,10 +7,10 @@ MIDI channel 1. Bracketed numbers are MIDI note numbers.
 | Press: MIDI/keys  |                 |                 |                 |                 |
 +-------------------+-----------------+-----------------+-----------------+-----------------+
 | M1 [42]           | Num/Clear [43]  | / [44]          | * [45]          | - [46]          |
-| Outputs           | Show/hide       | Prev type       | Next type       | Smaller         |
+| Code & Answers    | Show/hide       | Prev type       | Next type       | Smaller         |
 +-------------------+-----------------+-----------------+-----------------+-----------------+
 | M2 [47]           | 7 [48]          | 8 [49]          | 9 [50]          | + [51]          |
-| Replies           | Page up         | Move up         | Page down       | Bigger          |
+| Say               | Half page up    | Move up         | Half page down  | Bigger          |
 +-------------------+-----------------+-----------------+-----------------+                 |
 | M3 [52]           | 4 [53]          | 5 [54]          | 6 [55]          |                 |
 | Context           | Move left       | Move down       | Move right      |                 |
@@ -19,13 +19,19 @@ MIDI channel 1. Bracketed numbers are MIDI note numbers.
 | Observed files    | Copy clean      | Center window   | Capture now     | Latest / live   |
 +-------------------+-----------------------------------+-----------------+                 |
 | M5 [61]           | 0 [62]                            | . [63]          |                 |
-| Debug events      | Voice start/stop                  | Click-through   |                 |
+| Capture frame     | Voice start/stop                  | Click-through   |                 |
 +-------------------+-----------------------------------+-----------------+-----------------+
 
 Knob turns browse only the selected type’s history. / and * switch types.
 Type selection and page navigation hold the current version.
-Enter resumes the latest version of the selected type only.
-M3/M4/M5 enter Debug; M1/M2 return to actionable output.
-Movement is 50 pixels per press. +/- resize both dimensions by 50 pixels.
+Enter resumes the latest version of the selected main category and Say, including the separate Say window.
+M3 sends Next question during an active practice session; otherwise it opens Context in Debug.
+M4 opens Observed files in Debug; M1/M2 return to actionable output.
+M5 shows/hides the capture frame and retains its capture area.
+8/4/5/6, +/-, and 2 (center) target the capture frame while visible;
+otherwise they target the output window. Movement/resize steps are 50 points.
+Debug Events is available through the UI.
 Click-through uses at most 5% background opacity; output text stays opaque.
 0 finishes recording and requests help on the second press.
+
+Normal type cycling is limited to Say, Code & Answers, and Visuals.

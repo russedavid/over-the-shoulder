@@ -125,15 +125,18 @@ class DiffRenderingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_diff(text, path="x")
 
-    def test_host_context_supports_current_and_proposed_code_without_corrupting_patch(self):
+    def test_host_context_keeps_complete_diff_and_clean_replacement_separate(self):
         before, after = "x = 1\n", "x = 2\n"
         artifact = Artifact(id="edit", kind="code", title="Edit", content=after, language="python", path="a.py", basis="verified_file",
                             source_ids=["source"], annotations=annotations(after), nodes=[], edges=[])
         response = Assistance(task="Edit", summary="Edit", artifacts=[artifact], conversation=[], observed_files=[], open_questions=[])
         result = derive_patches(response, {"a.py": before}).artifacts[0]
         self.assertEqual(result.diff_context.before, before)
-        self.assertEqual(artifact_document(result, view="current").text, "x = 1")
-        self.assertIn("# Explain source line 1.", artifact_document(result, view="proposed").text)
+        document = artifact_document(result)
+        self.assertEqual([r.text for r in document.rows if r.kind == "remove"], ["x = 1"])
+        self.assertEqual([r.text for r in document.rows if r.kind == "add"], ["x = 2"])
+        self.assertIn("# Explain source line 1.", document.text)
+        self.assertEqual(result.diff_context.after, after)
         self.assertEqual(result.clean_text(), result.content)
         self.assertNotIn("# Explain", result.content)
         self.assertEqual(ast.dump(ast.parse(result.annotated_text())), ast.dump(ast.parse(after)))

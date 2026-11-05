@@ -93,7 +93,7 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(string_preview('{"summary":"before\\'), "before")
         self.assertIs(completed_field('{"answer_needed":false,"response":', "answer_needed"), False)
 
-    def test_quick_preview_requires_positive_decision_and_known_sources(self):
+    def test_quick_preview_does_not_wait_for_reference_validation(self):
         p = QuickProgress(lambda _: None, {"known"})
         self.assertEqual(
             p.preview_parser('{"answer_needed":true,"source_ids":["known"],"response":{"summary":"Keep zero'),
@@ -101,11 +101,11 @@ class StreamingTests(unittest.TestCase):
         )
         for flag, source in ((False, "known"), (True, "invented")):
             raw = json.dumps({"answer_needed": flag, "source_ids": [source], "response": {"summary": "hidden"}})
-            self.assertEqual(p.preview_parser(raw), "")
+            self.assertEqual(p.preview_parser(raw), "hidden" if flag else "")
 
 
 class QuickDecisionTests(unittest.TestCase):
-    def test_one_call_can_retain_previous_answer_and_explicit_help_cannot_be_suppressed(self):
+    def test_no_change_keeps_previous_answer_without_a_retry(self):
         context, _ = seed("repeat_after_answer")
         base = SimpleNamespace(
             choice=Settings().quick,
@@ -124,10 +124,10 @@ class QuickDecisionTests(unittest.TestCase):
         self.assertEqual(base.generate_json.call_count, 1)
         sent = json.loads(base.generate_json.call_args.kwargs["prompt"])
         self.assertTrue(sent["previous_answer"])
-        with self.assertRaises(ValueError):
-            provider.generate(replace(snapshot, automatic_refresh=False), "quick", Cancellation(), lambda _: None)
+        self.assertIsInstance(provider.generate(replace(snapshot, automatic_refresh=False), "quick", Cancellation(), lambda _: None), NoAnswerUpdate)
+        self.assertEqual(base.generate_json.call_count, 2)
 
-    def test_unknown_decision_sources_cannot_publish_a_summary(self):
+    def test_unknown_decision_sources_do_not_block_a_summary(self):
         context, _ = seed("new_question")
         raw = {
             "answer_needed": True,
@@ -136,8 +136,8 @@ class QuickDecisionTests(unittest.TestCase):
             "response": {"task": "Task", "summary": "Bad source", "conversation": [], "open_questions": []},
         }
         base = SimpleNamespace(choice=Settings().quick, generate_json=lambda *a, **k: raw)
-        with self.assertRaises(ValueError):
-            QuickProvider(base).generate(context.snapshot(), "quick", Cancellation(), lambda _: None)
+        result = QuickProvider(base).generate(context.snapshot(), "quick", Cancellation(), lambda _: None)
+        self.assertEqual(result.summary, raw["response"]["summary"])
 
 
 class CombinedAnswerTests(unittest.TestCase):
@@ -185,7 +185,7 @@ class CombinedAnswerTests(unittest.TestCase):
         response = CombinedTaskProvider(base).generate(context.snapshot(), "deep", Cancellation(), lambda _: None)
         self.assertEqual(base.generate_json.call_count, 1)
         self.assertEqual(json.loads(next(a.content for a in response.artifacts if a.id == "valid")), {"a": 2})
-        self.assertNotIn("invalid", [a.id for a in response.artifacts])
+        self.assertEqual(next(a.content for a in response.artifacts if a.id == "invalid"), "not json")
         self.assertTrue(response._delivery_notes)
         self.assertEqual(response._task_plan, plan)
 

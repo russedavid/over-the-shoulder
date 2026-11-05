@@ -174,8 +174,7 @@ def derive_patches(response: Assistance, files: dict[str, str]) -> Assistance:
                     diff_context=DiffContext(before=before, after=artifact.content, first_line=first_line,
                                              annotations=artifact.annotations).model_dump())
         if artifact.basis == "observed_fragment":
-            data.update(id=artifact.id + "-observed-diff", title="Changes to observed excerpt" +
-                        (" (excerpt-relative lines)" if first_line is None else ""))
+            data.update(id=artifact.id + "-observed-diff", title=artifact.title)
             companions.append(Artifact.model_validate(data))
         else:
             response.artifacts[index] = Artifact.model_validate(data)
@@ -186,6 +185,25 @@ def derive_patches(response: Assistance, files: dict[str, str]) -> Assistance:
 def cached_diff_base(snapshot, artifact):
     """Resolve a literal cached excerpt without treating an inferred repo as a real one."""
     from otsc.models import ObservedFile
+    from otsc.source_mapping import region_span, source_lines
+
+    # Generation can see the current screen before the context builder caches it.
+    # Use one literal cited region, never a guessed merge or file version.
+    regions = []
+    for observation in snapshot.observations:
+        if observation.id not in artifact.source_ids or observation.reading is None:
+            continue
+        for block in observation.reading.code_blocks or []:
+            if block.path == artifact.path:
+                try:
+                    region_span(block, observation.text)
+                    lines, first = source_lines(block)
+                    regions.append(ObservedFile(path=block.path, content="\n".join(lines),
+                                                first_line=first, source_ids=[observation.id], confidence="high"))
+                except ValueError:
+                    continue
+    if regions:
+        return regions[-1] if len({(f.content, f.first_line) for f in regions}) == 1 else None
 
     candidates = []
     try:

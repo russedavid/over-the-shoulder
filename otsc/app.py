@@ -5,6 +5,7 @@ import math
 import queue
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,12 +15,14 @@ from Foundation import NSMakeRect, NSObject, NSRunLoop, NSRunLoopCommonModes, NS
 from PyObjCTools import AppHelper
 
 from otsc.capture import AudioCapture, ScreenCapture, UnchangedScreen
+from otsc.capture_filter import VERSION as CAPTURE_FILTER_VERSION
+from otsc.capture_filter import CaptureFilter, quarantine_legacy_context
 from otsc.capture_frame import CaptureFrame
-from otsc.code_rendering import artifact_document, commented_code, language_info
+from otsc.code_rendering import artifact_document, commented_code, draft_document, language_info
 from otsc.code_view import code_scroll
 from otsc.context import ContextStore
 from otsc.context_builder import ContextBuilder
-from otsc.demo import DemoProvider, seed_demo
+from otsc.demo import seed_demo
 from otsc.diagram import diagram_layout, diagram_svg, edge_geometry
 from otsc.diff_rendering import CodeDocument, CodeRow
 from otsc.images import ImageCoordinator, image_path, resolve_image, update_image_memory
@@ -45,22 +48,27 @@ from otsc.output_browser import (
     GUIDANCE,
     LIVE_DEBUG,
     REPLIES,
-    OutputBrowser,
     artifact_key,
 )
+from otsc.output_categories import CATEGORY_KEYS, SAY, VISUAL, WORK
+from otsc.output_categories import CategoryBrowser as OutputBrowser
 from otsc.output_history import OutputHistory
+from otsc.parallel_assistance import CategoryCoordinator
 from otsc.perception import read_screen
-from otsc.planning import CombinedTaskProvider, TaskPlanningProvider
+from otsc.practice import PracticeLog, PracticeState, load_decks, practice_directory
 from otsc.preferences import Preferences
+from otsc.preparation import ContextPreparer
 from otsc.privacy import private_write, redact
-from otsc.providers import provider_for
-from otsc.quick import QuickProvider
-from otsc.scheduler import Cancellation, Cancelled, Coordinator
+from otsc.provider_status import reset_provider_failures
+from otsc.providers import provider_for, reset_provider_contexts
+from otsc.say_window import SayWindow
+from otsc.scheduler import Cancellation, Cancelled
 from otsc.session_archive import SessionArchive
 from otsc.sessions import checkpoint, load_session, restore_context, save_session
 from otsc.settings import Credentials, Settings, load_settings, save_settings
 from otsc.task_details import TaskDetails
 from otsc.telemetry import Progress, TraceStore, digest
+from otsc.window_state import ViewCheckpoint, capture_placement, restore_placement
 from otsc.workspace import read_project
 
 
@@ -129,6 +137,7 @@ class Controller(NSObject):
         self.credentials = Credentials()
         self.session_archive = SessionArchive() if not self.demo and self.settings.local_session_memory else None
         self.context = ContextStore(observation_sink=self.store_observation)
+        self.context.capture_filter_version = CAPTURE_FILTER_VERSION if self.settings.capture_filter_enabled else ""
         self.context.set_goal(self.settings.goal)
         self.context.set_repo(self.settings.project_folder)
         self.events = queue.Queue()
@@ -136,19 +145,24 @@ class Controller(NSObject):
             enabled=not self.demo and self.settings.operational_metadata,
             source=getattr(options, "trace_source", "interactive"),
         )
-        self.coordinator = Coordinator(
+        self.coordinator = CategoryCoordinator(
             self.context, self.get_provider, hourly_limit=self.settings.hourly_requests, trace=self.trace, independent_quick=True
         )
         self.output_history = OutputHistory(on_append=self.store_output)
+        self.visual_output = None
         self.browser = OutputBrowser()
         self.debug_mode = False
         self.composer_open = False
         self.notice_text = ""
+        self.delivery_diagnostics = deque(maxlen=100)
         self.code_render_error = ""
         self.type_buttons = {}
         self.image_worker = ImageCoordinator(self.events, lambda: self.settings.image, self.credentials, trace=self.trace)
         self.history_choices = []
         self.context_builder = ContextBuilder(self.context, lambda: self.get_provider("context_builder"), trace=self.trace)
+        self.capture_filter = None if self.demo else CaptureFilter(
+            self.events, lambda: provider_for(self.settings.capture_filter_model, self.credentials), trace=self.trace)
+        self.filter_restore_backlog = deque()
         self.context_build_pending = False
         self.auto_help_pending = False
         self.next_answer_attempt = 0
@@ -157,6 +171,14 @@ class Controller(NSObject):
         self.loaded_base_hashes = {}
         self.restored_artifact_keys = set()
         self.task_details_window = None
+        self.practice = None
+        self.practice_log = None
+        self.practice_window = None
+        self.practice_pending = None
+        self.practice_last_click = -1.0
+        self.say_window = None
+        self.say_preview = None
+        self.held_say_preview = None
         self.capture_selector = None
         self.screen = ScreenCapture()
         self.audio = None
@@ -178,17 +200,33 @@ class Controller(NSObject):
         self.pending_manual = False
         self.manual_help_pending = False
         self.awaiting_audio_flush = None
+        self.manual_audio_filters = frozenset()
         self.buffered_context = []
         self.next_capture = 0
         self.selected_id = ""
         self.displayed_artifacts = []
         self.artifact_context = None
+        self.work_preview = None
+        self.held_work_preview = None
+        self.displayed_work_preview = None
         self.preferences = None
         self.closed = False
+        self.recovery_writer = None
+        self.recovery_at = 0
+        self.recovery_saving = False
+        self.recovery_placement = None
+        self.recovered_draft = None
         self.smoke_step = 0
         self.smoke_started = time.monotonic()
         self.make_window()
+        self.say_window = SayWindow.alloc().initWithController_(self)
+        self.set_say_window_visible(self.settings.say_window_visible)
         self.make_menu()
+        if not self.demo:
+            from otsc.recovery import RecoveryWriter
+
+            self.recovery_writer = RecoveryWriter(getattr(options, "recovery_directory", None))
+            self.remember_window()
         self.timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
             0.10, self, "tick:", None, True
         )
@@ -201,6 +239,15 @@ class Controller(NSObject):
             self.status.setStringValue_(self.settings_error)
             self.notice_text = self.settings_error
             self.relayout()
+        if getattr(options, "recover_session", False):
+            from otsc.recovery import load_recovery
+
+            try:
+                self.restore_session(load_recovery(options.recovery_directory))
+                self.notice_text = "Recovered after an interruption. Capture is paused. Press Start following when ready."
+            except (OSError, ValueError):
+                self.notice_text = "The previous process stopped before a complete checkpoint was saved. Capture is paused."
+            self.relayout()
         if not options.smoke_test:
             self.window.makeKeyAndOrderFront_(None)
             A.NSApp.activateIgnoringOtherApps_(True)
@@ -209,6 +256,13 @@ class Controller(NSObject):
         if not self.demo and not getattr(options, "disable_midi", False):
             self.midi = MidiInput(self.events)
             self.midi.start()
+        if getattr(options, "practice", None) and not getattr(options, "recover_session", False):
+            try:
+                deck = next(d for d in load_decks() if d.id == options.practice)
+                self.start_practice(deck)
+                self.practice_(None)
+            except (ValueError, StopIteration, OSError) as error:
+                self.status.setStringValue_("Practice could not be opened: " + redact(str(error))[:200])
         self.configure_ui_watchdog()
         return self
 
@@ -216,11 +270,15 @@ class Controller(NSObject):
     def store_observation(self, session_id, observation):
         if self.session_archive and not self.demo and self.settings.local_session_memory:
             self.session_archive.observation(session_id, observation)
+        if getattr(self, "practice_log", None):
+            self.practice_log.observation(observation)
 
     @objc.python_method
     def store_output(self, output):
         if self.session_archive and not self.demo and self.settings.local_session_memory:
             self.session_archive.output(output)
+        if getattr(self, "practice_log", None):
+            self.practice_log.output(output)
 
     @objc.python_method
     def configure_session_storage(self):
@@ -245,30 +303,37 @@ class Controller(NSObject):
             self.ui_watchdog.close()
         self.ui_watchdog = UIWatchdog(self.trace) if not self.demo and self.trace.enabled else None
         self.ui_heartbeat_timer = None
-        if self.ui_watchdog:
+        if self.ui_watchdog or getattr(self, "recovery_writer", None) or getattr(getattr(self, "options", None), "recovery_fd", None) is not None:
             self.ui_heartbeat_timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
                 .5, self, "uiHeartbeat:", None, True)
             NSRunLoop.mainRunLoop().addTimer_forMode_(self.ui_heartbeat_timer, NSRunLoopCommonModes)
+            NSRunLoop.mainRunLoop().addTimer_forMode_(self.ui_heartbeat_timer, A.NSModalPanelRunLoopMode)
 
     def uiHeartbeat_(self, timer):
-        if not self.closed and self.ui_watchdog:
+        if self.closed:
+            return
+        from otsc.recovery import send_heartbeat
+
+        send_heartbeat(getattr(getattr(self, "options", None), "recovery_fd", None))
+        if self.ui_watchdog:
             self.ui_watchdog.heartbeat()
+        if getattr(self, "recovery_writer", None):
+            self.remember_window()
+            self.save_recovery_checkpoint()
+            error = self.recovery_writer.error
+            if error and error != getattr(self, "recovery_storage_error", ""):
+                self.notice_text = "Recovery could not be saved. Check free disk space; the previous checkpoint has been kept."
+                self.trace.record("checkpoint_error", error_type=error)
+                self.relayout()
+            self.recovery_storage_error = error
 
     @objc.python_method
-    def get_provider(self, lane):
+    def get_provider(self, lane, preparing=False):
         if self.demo:
-            return DemoProvider()
-        provider = provider_for(getattr(self.settings, lane), self.credentials)
-        if lane == "quick" and hasattr(provider, "generate_json"):
-            return QuickProvider(provider)
-        if lane == "deep" and hasattr(provider, "generate_json"):
-            provider = CombinedTaskProvider(provider) if self.settings.combined_deep else TaskPlanningProvider(
-                provider, provider_for(self.settings.planner, self.credentials))
-        if lane == "deep" and self.settings.inspection_enabled and hasattr(provider, "generate_json"):
-            from otsc.inspection import InspectionProvider
-
-            return InspectionProvider(provider)
-        return provider
+            from otsc.parallel_assistance import CategoryDemoProvider
+            return CategoryDemoProvider()
+        from otsc.parallel_reasoning import category_provider
+        return category_provider(self.settings, self.credentials, lane, preparing=preparing)
 
     @objc.python_method
     def make_window(self):
@@ -297,15 +362,20 @@ class Controller(NSObject):
             ("help", "Help now", "helpNow:"),
             ("capture", "Capture now", "captureNow:"),
             ("capture_window", "Capture window", "captureWindow:"),
+            ("say_window", "Say window", "toggleSayWindow:"),
             ("start", "Start following", "toggleRunning:"),
             ("settings", "Settings", "settings:"),
             ("project", "Project…", "selectProject:"),
             ("new", "New task", "newTask:"),
             ("sharing", "Sharing: Off", "toggleSharing:"),
             ("task", "Task…", "toggleComposer:"),
+            ("practice", "Practice…", "practice:"),
             ("debug", "Debug", "toggleDebug:"),
         ]:
-            self.controls[name] = button(self.root, title, self, action, checkbox=name == "debug")
+            self.controls[name] = button(self.root, title, self, action, checkbox=name in {"debug", "say_window"})
+        self.controls["say_window"].setToolTip_(
+            "Show a separate Say window with the same held/live selection. Window sharing stays off."
+        )
         self.controls["sharing"].setToolTip_(
             "Off: visible to you, excluded from this app's screenshots. On: allow sharing; hide briefly for this app's captures. Starts Off each launch."
         )
@@ -343,25 +413,17 @@ class Controller(NSObject):
         self.latest = button(self.root, "Latest", self, "latestOutput:")
         self.older.setToolTip_("Previous version of the selected output type.")
         self.newer.setToolTip_("Next version of the selected output type; keep it held.")
-        self.latest.setToolTip_("Show the latest version and resume updates for this type.")
+        self.latest.setToolTip_("Resume the latest output for this type and Say, including the separate Say window.")
         self.copy = button(self.root, "Copy clean", self, "copyClean:")
         self.copy_notes = button(self.root, "Copy with comments", self, "copyExplained:")
         self.export = button(self.root, "Export…", self, "exportArtifact:")
         self.body_scroll, self.body = scroll_text(self.root, monospace=True)
         self.code_scroll, self.code_text = code_scroll(self.root)
+        self.body_scroll.on_user_scroll = self.hold_output_for_reading
+        self.code_scroll.on_user_scroll = self.hold_output_for_reading
         self.code_scroll.setHidden_(True)
         self.code_info = label(self.root, "", size=12)
         self.code_info.setHidden_(True)
-        self.diff_selector = A.NSSegmentedControl.alloc().initWithFrame_(NSMakeRect(0, 0, 280, 28))
-        self.diff_selector.setSegmentCount_(3)
-        for index, title in enumerate(("Changes", "Current", "Proposed")):
-            self.diff_selector.setLabel_forSegment_(title, index)
-            self.diff_selector.setWidth_forSegment_(90, index)
-        self.diff_selector.setSelectedSegment_(0)
-        self.diff_selector.setTarget_(self)
-        self.diff_selector.setAction_("changeDiffView:")
-        self.root.addSubview_(self.diff_selector)
-        self.diff_selector.setHidden_(True)
         self.graph_scroll = A.NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, 400, 300))
         self.graph_scroll.setHasVerticalScroller_(True)
         self.graph_scroll.setAutohidesScrollers_(True)
@@ -389,6 +451,96 @@ class Controller(NSObject):
         self.relayout()
         self.render_response()
         self.update_navigation_controls()
+        if not self.demo:
+            from otsc.recovery import load_placement
+
+            placement = load_placement()
+            if placement:
+                try:
+                    restore_placement(self.window, placement)
+                except ValueError:
+                    pass
+
+    @objc.python_method
+    def remember_window(self):
+        writer = getattr(self, "recovery_writer", None)
+        if not writer or self.closed or self.recovery_saving:
+            return
+        placement = capture_placement(self.window)
+        if placement != self.recovery_placement:
+            writer.submit(placement=placement)
+            self.recovery_placement = placement
+
+    def windowDidMove_(self, notification):
+        self.remember_window()
+
+    def windowDidResize_(self, notification):
+        self.remember_window()
+
+    @objc.python_method
+    def capture_view_state(self):
+        say_text, _, say_draft = self.say_presentation()
+        draft = self.recovered_draft
+        preview = self.current_work_preview()
+        if preview:
+            draft = {"category": GUIDANCE, "title": preview["data"]["title"], "text": preview["data"]["content"]}
+        elif ("quick" in self.coordinator.active_lanes and not self.body_scroll.isHidden()
+              and str(self.output_title.stringValue()).endswith(" · Draft")):
+            draft = {"category": self.browser.active_key, "title": str(self.output_title.stringValue()), "text": str(self.body.string())}
+        return ViewCheckpoint(
+            window=capture_placement(self.window),
+            say_window=capture_placement(self.say_window.window) if self.say_window else None,
+            say_window_visible=self.settings.say_window_visible,
+            say_scroll=tuple(self.say_window.scroll.contentView().bounds().origin) if self.say_window else (0, 0),
+            say_draft_text=say_text if say_draft else "",
+            scroll={name: tuple(getattr(self, name + "_scroll").contentView().bounds().origin)
+                    for name in ("body", "code", "graph", "image")},
+            comments=bool(self.annotation.state()),
+            composer_open=self.composer_open, click_through=bool(self.window.ignoresMouseEvents()),
+            goal_draft=redact(str(self.goal.stringValue())), context_draft=redact(str(self.input.string())),
+            speaker_index=self.source.indexOfSelectedItem(),
+            draft_category=draft["category"] if draft else "", draft_title=draft["title"] if draft else "",
+            draft_text=draft["text"] if draft else "",
+        )
+
+    @objc.python_method
+    def save_recovery_checkpoint(self, force=False):
+        writer = getattr(self, "recovery_writer", None)
+        if not writer or not writer.directory or self.recovery_saving:
+            return
+        now = time.monotonic()
+        if not force and now - self.recovery_at < 2:
+            return
+        self.recovery_at, self.recovery_saving = now, True
+        try:
+            document = self.make_checkpoint()
+            writer.submit(document=document)
+        except (OSError, ValueError):
+            self.trace.record("checkpoint_error", error_type="RecoveryError")
+        finally:
+            self.recovery_saving = False
+
+    @objc.python_method
+    def restore_view_scroll(self, view):
+        if self.closed:
+            return
+        if not self.code_scroll.isHidden():
+            self.code_text.finish_document_layout()
+        for name, origin in view.scroll.items():
+            if name not in {"body", "code", "graph", "image"}:
+                continue
+            scroll = getattr(self, name + "_scroll")
+            clip = scroll.contentView()
+            bounds = clip.bounds()
+            position = clip.constrainBoundsRect_(NSMakeRect(*origin, bounds.size.width, bounds.size.height))
+            clip.scrollToPoint_(position.origin)
+            scroll.reflectScrolledClipView_(clip)
+        if self.say_window:
+            clip = self.say_window.scroll.contentView()
+            bounds = clip.bounds()
+            position = clip.constrainBoundsRect_(NSMakeRect(*view.say_scroll, bounds.size.width, bounds.size.height))
+            clip.scrollToPoint_(position.origin)
+            self.say_window.scroll.reflectScrolledClipView_(clip)
 
     @objc.python_method
     def make_menu(self):
@@ -399,13 +551,16 @@ class Controller(NSObject):
             ("Help now", "helpNow:", "\r"),
             ("Settings…", "settings:", ","),
             ("Show / hide capture window", "captureWindow:", ""),
+            ("Show / hide Say window", "toggleSayWindow:", ""),
             ("Capture primary display", "capturePrimaryDisplay:", ""),
             ("Toggle click-through", "toggleClickThrough:", "i"),
             ("Toggle debug view", "toggleDebug:", "d"),
             ("Hide / show window", "toggleVisibility:", ""),
             ("New task", "newTask:", "n"),
             ("Task details…", "taskDetails:", ""),
+            ("Practice session…", "practice:", ""),
             ("Save task session", "saveSession:", "s"),
+            ("Save capture filter review…", "saveFilterReview:", ""),
             ("Open task session…", "openSession:", "o"),
             ("Resume last saved task", "resumeLastSession:", ""),
             ("Remember sessions locally", "toggleSessionMemory:", ""),
@@ -426,6 +581,9 @@ class Controller(NSObject):
             if action == "toggleInspection:":
                 item.setState_(int(self.settings.inspection_enabled))
                 self.inspection_menu_item = item
+            if action == "toggleSayWindow:":
+                item.setState_(int(self.settings.say_window_visible))
+                self.say_window_menu_item = item
             if action in {"toggleClickThrough:", "toggleDebug:"}:
                 item.setKeyEquivalentModifierMask_(A.NSEventModifierFlagCommand | A.NSEventModifierFlagShift)
             submenu.addItem_(item)
@@ -451,8 +609,8 @@ class Controller(NSObject):
             return
         w, h = self.root.bounds().size
         x, toolbar_y = 12, 12
-        for name, width in [("help", 88), ("start", 130), ("capture", 100), ("capture_window", 136),
-                            ("task", 72), ("new", 86), ("settings", 82), ("debug", 76)]:
+        for name, width in [("help", 88), ("start", 130), ("capture", 100), ("capture_window", 136), ("say_window", 112),
+                            ("task", 72), ("practice", 98), ("new", 86), ("settings", 82), ("debug", 76)]:
             if x + width > w - 12:
                 x, toolbar_y = 12, toolbar_y + 36
             frame(self.controls[name], x, toolbar_y, width, 30)
@@ -482,12 +640,9 @@ class Controller(NSObject):
         frame(self.notice_label, main_x, top + 32, main_w, 40)
         for scroll in (self.body_scroll, self.graph_scroll, self.image_scroll):
             frame(scroll, main_x, top + 38 + notice_height, main_w, bottom - top - 38 - notice_height)
-        is_patch = bool(self.current_artifact() and self.current_artifact().kind == "patch")
         code_top = top + 38 + notice_height
-        frame(self.diff_selector, main_x, code_top, 280, 28)
-        frame(self.code_info, main_x, code_top + (32 if is_patch else 0), main_w, 28)
-        toolbar = 62 if is_patch else 30
-        frame(self.code_scroll, main_x, code_top + toolbar, main_w, bottom - code_top - toolbar)
+        frame(self.code_info, main_x, code_top, main_w, 28)
+        frame(self.code_scroll, main_x, code_top + 30, main_w, bottom - code_top - 30)
         picture = self.image_view.image()
         if picture:
             width = self.image_scroll.contentSize().width
@@ -518,11 +673,28 @@ class Controller(NSObject):
     @objc.python_method
     def apply_settings(self, settings):
         self.pause()
+        reset_provider_contexts()
+        reset_provider_failures()
+        if getattr(self, "context_preparer", None):
+            self.context_preparer.cancel(reset=True)
         if self.capture_selector:
             self.capture_selector.dispose()
             self.capture_selector = None
+        recovery_changed = settings.recover_stalls != self.settings.recover_stalls
         self.settings = settings
         self.configure_session_storage()
+        if recovery_changed and self.recovery_writer:
+            from otsc.recovery import RecoveryWriter, send_heartbeat
+
+            self.recovery_writer.close()
+            self.recovery_writer = RecoveryWriter(getattr(self.options, "recovery_directory", None) if settings.recover_stalls else None)
+            send_heartbeat(getattr(self.options, "recovery_fd", None), b"E" if settings.recover_stalls else b"D")
+        if settings.capture_filter_enabled and not self.demo:
+            self.filter_restore_backlog.extend(quarantine_legacy_context(self.context))
+        elif not settings.capture_filter_enabled:
+            self.context.capture_filter_version = ""
+            while self.filter_restore_backlog:
+                self.apply_context_event(self.filter_restore_backlog.popleft())
         self.controls["capture_window"].setTitle_("Capture window")
         self.notice_text = ""
         self.trace.enabled = settings.operational_metadata and not self.demo
@@ -545,33 +717,55 @@ class Controller(NSObject):
         self.preferences.window.makeKeyAndOrderFront_(None)
 
     def helpNow_(self, sender):
+        if getattr(self, "practice_pending", None) and self.manual_help_pending:
+            return
+        reset_provider_failures()
+        if getattr(self, "context_preparer", None):
+            self.context_preparer.cancel()
         self.context.set_goal(str(self.goal.stringValue()))
         self.flush_context()
         if not self.demo and not self.settings.configured:
+            Controller.cancel_practice_prompt(self)
+            Controller.refresh_practice(self, "Configure the models, then press Next again.")
             self.settings_(None)
             return
         if self.demo:
-            self.coordinator.request(manual=True)
+            if getattr(self, "practice_pending", None):
+                self.preserve_interrupted_output()
+                self.coordinator.cancel()
+            if not getattr(self, "practice_pending", None) or self.commit_practice_prompt():
+                self.coordinator.request(manual=True)
             return
+        self.preserve_interrupted_output()
         self.coordinator.cancel()
         self.manual_help_pending = True
         self.pending_manual = True
         self.awaiting_audio_flush = None
+        self.manual_audio_filters = self.capture_filter.pending_ids("audio_filter") if self.capture_filter else frozenset()
         if self.audio and not self.audio.stop_event.is_set() and self.settings.transcription != "disabled":
             self.awaiting_audio_flush = self.audio.flush_for_help(stop_capture=self.stop_voice_after_help)
-        self.capture_context(request_after=False)
-        self.context_build_pending = True
-        self.capture_request_after = True
+        if not getattr(self, "practice_pending", None) or self.practice_pending[0].kind != "closing":
+            self.capture_context(request_after=False)
+            self.context_build_pending = True
+            self.capture_request_after = True
         self.send_manual_help_if_ready()
 
     @objc.python_method
     def send_manual_help_if_ready(self):
+        worker = getattr(self, "capture_filter", None)
+        audio_waiting = bool(worker and worker.pending_ids("audio_filter") & self.manual_audio_filters)
         if (self.manual_help_pending and self.awaiting_audio_flush is None
-                and (self.context.snapshot().observations or not self.capture_busy)):
+                and not audio_waiting
+                and not getattr(self, "filter_restore_backlog", ())
+                and not (getattr(self, "capture_filter", None) and self.capture_filter.restoring())
+                and (getattr(self, "practice_pending", None) or self.context.snapshot().observations or not (self.capture_busy or (
+                    getattr(self, "capture_filter", None) and self.capture_filter.pending("screen_filter"))))):
             self.manual_help_pending = False
             self.pending_manual = False
             self.flush_context()
-            self.coordinator.request(manual=True)
+            should_request = not getattr(self, "practice_pending", None) or self.commit_practice_prompt()
+            if should_request:
+                self.coordinator.request(manual=True)
             self.finish_voice_capture()
 
     @objc.python_method
@@ -594,7 +788,10 @@ class Controller(NSObject):
             "Uncertain speaker": ("typed", "uncertain", "note"),
             "Screen / code": ("screen", "not_applicable", "screen"),
         }[choice]
-        self.context.add(kind, text, channel, speaker, interrupting=True)
+        if kind == "screen" and self.capture_filter and self.settings.capture_filter_enabled:
+            self.queue_capture_filter({"type": "capture_done", "screen": (text, ""), "at": time.time(), "_interrupting": True})
+        else:
+            self.context.add(kind, text, channel, speaker, interrupting=True)
         self.input.setString_("")
         self.status.setStringValue_("Context added. Press Help now, or let following pick it up.")
         self.refresh_body()
@@ -649,11 +846,15 @@ class Controller(NSObject):
             self.status.setStringValue_(
                 "Synthetic cadence is active. Unchanged context will not regenerate a response."
             )
+            Controller.refresh_practice(self)
             return
         if not self.settings.configured:
             self.settings_(None)
             return
         self.context.set_goal(str(self.goal.stringValue()))
+        if not getattr(self, "context_preparer", None):
+            self.context_preparer = ContextPreparer(lambda lane: self.get_provider(lane, preparing=True), self.trace)
+        self.context_preparer.start(self.context.snapshot())
         try:
             if self.audio is None or self.audio.stop_event.is_set():
                 self.audio = AudioCapture(self.settings, self.events, self.credentials)
@@ -663,24 +864,35 @@ class Controller(NSObject):
             self.controls["start"].setTitle_("Pause following")
             self.next_capture = 0
             self.capture_context(request_after=True)
+            Controller.refresh_practice(self)
         except Exception as error:
             self.pause()
             self.status.setStringValue_(redact(str(error)))
 
     @objc.python_method
     def pause(self):
+        Controller.cancel_practice_prompt(self)
         self.running = False
+        self.preserve_interrupted_output()
+        if getattr(self, "context_preparer", None):
+            self.context_preparer.cancel()
         self.screen.invalidate_frame()
         self.capture_generation += 1
         if self.capture_token:
             self.capture_token.cancel()
         self.finish_screen_capture(self.capture_id)
         self.context_builder.cancel()
+        if getattr(self, "capture_filter", None):
+            unfinished = self.capture_filter.cancel()
+            for item in reversed(unfinished):
+                if "_restored_source_id" in item:
+                    self.filter_restore_backlog.appendleft(item)
         self.context_build_pending = self.auto_help_pending = False
         self.capture_request_after = False
         self.pending_manual = False
         self.manual_help_pending = False
         self.awaiting_audio_flush = None
+        self.manual_audio_filters = frozenset()
         self.voice_recording = False
         self.voice_started_audio = False
         self.stop_voice_after_help = False
@@ -689,8 +901,10 @@ class Controller(NSObject):
             self.audio.stop()
             self.audio = None
         self.coordinator.cancel()
+        self.render_response()
         self.controls["start"].setTitle_("Start following")
         self.status.setStringValue_("Following paused. Current work stays available.")
+        Controller.refresh_practice(self)
 
     @objc.python_method
     def capture_context(self, request_after=False):
@@ -714,7 +928,12 @@ class Controller(NSObject):
         if hide_for_capture:
             self.capture_hidden_for = identity
             self.window.orderOut_(None)
-        self.status.setStringValue_("Reading the screen with Astra low / Fast…" if settings.capture_screen else "Reading the selected project…")
+        if settings.capture_screen:
+            processing = " / ".join(value for value in (settings.ocr.reasoning, "Fast" if settings.ocr.fast_mode else "") if value)
+            model = settings.ocr.model + (f" ({processing})" if processing else "")
+            self.status.setStringValue_(f"Reading the screen with {model}…")
+        else:
+            self.status.setStringValue_("Reading the selected project…")
 
         finish_scheduled = threading.Event()
 
@@ -725,8 +944,10 @@ class Controller(NSObject):
                 AppHelper.callAfter(self.finish_screen_capture, identity)
 
         def worker():
-            result = {"type": "capture_done", "generation": generation, "capture_id": identity, "root": root, "at": time.time()}
+            result = {"type": "capture_done", "generation": generation, "capture_id": identity, "root": root,
+                      "at": time.time(), "_continuous_capture": bool(request_after)}
             started = time.monotonic()
+            stage = "screen_capture"
             try:
                 try:
                     token.check()
@@ -738,6 +959,9 @@ class Controller(NSObject):
                             _, path = self.screen.capture(
                                 settings.screen_region,
                                 keep_image=True, full_resolution=True, on_captured=finish_capture,
+                                on_region_changed=lambda region: self.events.put({
+                                    "type": "capture_region_recovered", "generation": generation,
+                                    "previous_region": settings.screen_region}),
                                 skip_unchanged=request_after,
                             )
                         except UnchangedScreen as unchanged:
@@ -748,12 +972,14 @@ class Controller(NSObject):
                     # Also restore on screenshot failure or cancellation before capture.
                     finish_capture()
                 if settings.capture_screen and path:
+                    stage = "screen_ocr"
                     token.check()
                     progress = Progress(lambda text: None, self.trace, request_id=identity, lane="ocr")
                     reading = read_screen(path, provider_for(settings.ocr, self.credentials), token, progress, at=result["at"])
                     result["screen"] = (reading.visible_text, path)
                     result["reading"] = reading.model_dump()
                 if root:
+                    stage = "project_read"
                     token.check()
                     result["files"], result["files_message"] = read_project(root, focus=goal)
                 token.check()
@@ -761,9 +987,11 @@ class Controller(NSObject):
                 result["cancelled"] = True
             except Exception as error:
                 result["error"] = redact(str(error))[:450]
+                result["error_type"] = type(error).__name__
             result["seconds"] = time.monotonic() - started
             self.trace.record("screen_reading_finished", request_id=identity, lane="ocr",
                               outcome="cancelled" if result.get("cancelled") else "error" if result.get("error") else "success",
+                              step=stage, error_type=result.get("error_type"),
                               elapsed_ms=round(result["seconds"] * 1000))
             self.events.put(result)
 
@@ -832,17 +1060,26 @@ class Controller(NSObject):
                     break
                 self.handle_event(event)
         now = time.monotonic()
+        if getattr(self, "filter_restore_backlog", None) and self.capture_filter:
+            while self.filter_restore_backlog and self.capture_filter.pending() < 16:
+                restored_event = self.filter_restore_backlog[0]
+                if not self.capture_filter.submit(restored_event, self.capture_generation, self.context.session_id, self.context.goal):
+                    break
+                self.filter_restore_backlog.popleft()
         if self.running and now >= self.next_capture:
             if self.demo:
                 self.next_capture = now + self.settings.interval_seconds
-                self.coordinator.request()
+                if Controller.practice_answers_ready(self):
+                    self.coordinator.request()
             elif not self.capture_busy:
                 self.capture_context(request_after=True)
         if not self.demo:
-            if self.running or self.context_build_pending:
+            restoring = bool(getattr(self, "filter_restore_backlog", ())) or bool(getattr(self, "capture_filter", None) and self.capture_filter.restoring())
+            if not restoring and (self.running or self.context_build_pending):
                 if self.context_builder.request():
                     self.context_build_pending = False
-            if (self.running or self.auto_help_pending) and not self.manual_help_pending and not self.voice_recording:
+            if (not restoring and (self.running or self.auto_help_pending) and not self.manual_help_pending
+                    and not self.voice_recording and Controller.practice_answers_ready(self)):
                 if now >= self.next_answer_attempt:
                     requested = self.coordinator.request()
                     self.next_answer_attempt = now + (0.1 if requested else 1)
@@ -853,14 +1090,33 @@ class Controller(NSObject):
         elif not self.demo:
             self.checkpoint_if_enabled()
         self.update_activity()
+        if getattr(self, "practice_log", None):
+            self.record_practice_visible()
 
     @objc.python_method
     def handle_event(self, event):
         kind = event["type"]
+        if getattr(self, "practice_log", None) and event.get("job") and kind == "progress":
+            self.practice_log.model_event(event, current=self.coordinator.event_is_current(event))
+        elif getattr(self, "practice_log", None) and kind == "started":
+            for job in self.coordinator.lane_jobs.values():
+                if job.request_id == event["request_id"]:
+                    self.practice_log.model_event({"type": "started", "job": job}, current=True)
         if kind == "midi":
             self.midi_action(event["action"])
+        elif kind == "practice_review_ready":
+            if self.practice and self.practice.run_id == event["run_id"]:
+                self.refresh_practice("Review could not be saved: " + event["error"] if event.get("error") else "Practice review saved locally.")
+                if event.get("open") and event.get("path"):
+                    A.NSWorkspace.sharedWorkspace().openURL_(A.NSURL.fileURLWithPath_(event["path"]))
         elif kind == "midi_status":
             self.status.setStringValue_(event["message"])
+        elif kind == "capture_region_recovered":
+            if (event["generation"] == self.capture_generation
+                    and self.settings.screen_region == event["previous_region"]):
+                self.capturePrimaryDisplay_(None)
+                self.status.setStringValue_("The saved capture area failed. Switched to the primary display; use Capture window to select another area.")
+                self.trace.record("capture_region_recovered", reason="primary_retry_succeeded")
         elif kind == "capture_done":
             if event.get("capture_id") != self.capture_id:
                 return
@@ -872,8 +1128,14 @@ class Controller(NSObject):
                 self.screen.accept_frame(event["screen"][1])
             if event.get("unchanged_screen"):
                 if not self.context.refresh_screen(event.get("unchanged_frame_path", ""), event["at"]):
-                    self.screen.invalidate_frame()  # Missing prior evidence needs a fresh OCR read.
-            self.apply_context_event(event)
+                    if not (getattr(self, "capture_filter", None) and self.capture_filter.pending("screen_filter")):
+                        self.screen.invalidate_frame()  # Missing prior evidence needs a fresh OCR read.
+            if event.get("screen") and getattr(self, "capture_filter", None) and self.settings.capture_filter_enabled:
+                self.queue_capture_filter({**event, "_request_after_filter": self.capture_request_after or self.manual_help_pending})
+                if "files" in event:
+                    self.context.set_verified_files(event["root"], event["files"])
+            else:
+                self.apply_context_event(event)
             if event.get("error"):
                 self.notice_text = event["error"][:350]
                 self.relayout()
@@ -888,15 +1150,42 @@ class Controller(NSObject):
                     else time.monotonic() + self.settings.interval_seconds
                 self.context_build_pending = True
             self.status.setStringValue_(
-                event.get("error") or event.get("files_message") or "Current screen added to context."
+                event.get("error") or event.get("files_message") or (
+                    "Screen read; checking captured context…" if getattr(self, "capture_filter", None) and self.capture_filter.pending("screen_filter")
+                    else "Current screen added to context.")
             )
             should_request = self.capture_request_after
             self.capture_request_after = False
             if self.manual_help_pending:
                 self.send_manual_help_if_ready()
-            if should_request and not event.get("error"):
+            if should_request:
                 self.auto_help_pending = True
             self.refresh_passive_views()
+        elif kind == "capture_filtered":
+            job = event["job"]
+            if not self.capture_filter.accept(event):
+                return
+            if job.generation != self.capture_generation or job.session_id != self.context.session_id:
+                return
+            if event.get("error"):
+                self.notice_text = "Captured context withheld: " + event["error"]
+                self.status.setStringValue_(self.notice_text)
+                # Keep unprocessed capture out of context, but continue Help now
+                # from the observations already available.
+                if job.event["type"] != "speech":
+                    self.screen.invalidate_frame()
+                    self.next_capture = time.monotonic() + 2
+                self.relayout()
+            elif event.get("filtered"):
+                self.apply_context_event(event["filtered"])
+                self.context_build_pending = True
+                self.auto_help_pending |= self.running or bool(event["filtered"].get("_request_after_filter"))
+                if self.notice_text.startswith(("Captured context withheld:", "Capture filter is busy.")):
+                    self.notice_text = ""
+                    self.relayout()
+                self.status.setStringValue_(f"Captured context checked · {event['seconds']:.2f}s.")
+                self.refresh_passive_views()
+            self.send_manual_help_if_ready()
         elif kind == "project":
             if event["generation"] == self.capture_generation:
                 self.context.set_verified_files(event["root"], event["files"])
@@ -909,31 +1198,34 @@ class Controller(NSObject):
             if kind == "audio_flushed":
                 if event["flush_id"] == self.awaiting_audio_flush:
                     self.awaiting_audio_flush = None
+                    # Freeze the boundary here: subsequent speech is for the next
+                    # answer, even if its filter finishes before these jobs do.
+                    self.manual_audio_filters = self.capture_filter.pending_ids("audio_filter") if self.capture_filter else frozenset()
                     if not event["complete"]:
-                        self.manual_help_pending = False
-                        self.pending_manual = False
-                        self.finish_voice_capture()
+                        self.manual_audio_filters = frozenset()
                         self.status.setStringValue_(
-                            "Recent speech could not be finished. Check the audio settings; the current screen is still available."
+                            "Recent speech could not be finished. Using the context already available."
                         )
                         self.notice_text = "Recent speech could not be finished. Check the audio settings."
                         self.relayout()
-                    else:
-                        self.send_manual_help_if_ready()
+                    self.send_manual_help_if_ready()
             elif kind == "speech":
-                self.apply_context_event(event)
-                self.status.setStringValue_(f"Heard {event['speaker']} through {event['channel']}. Context updated.")
-                self.refresh_passive_views()
+                if getattr(self, "capture_filter", None) and self.settings.capture_filter_enabled:
+                    self.queue_capture_filter(event)
+                else:
+                    self.apply_context_event(event)
+                    self.status.setStringValue_(f"Heard {event['speaker']} through {event['channel']}. Context updated.")
+                    self.refresh_passive_views()
             else:
                 if kind == "audio_error":
                     self.notice_text = event["message"][:350]
                     self.relayout()
-                    self.manual_help_pending = False
-                    self.pending_manual = False
                     self.awaiting_audio_flush = None
+                    self.manual_audio_filters = frozenset()
                     self.voice_recording = False
                     self.voice_started_audio = False
                     self.finish_voice_capture()
+                    self.send_manual_help_if_ready()
                 self.status.setStringValue_(event["message"])
         elif kind == "context_built":
             changed = self.context_builder.accept(event)
@@ -944,16 +1236,57 @@ class Controller(NSObject):
         elif kind == "image_ready":
             self.accept_image(event)
         elif kind == "started":
+            self.recovered_draft = None
             self.notice_text = ""
+            if self.work_preview and self.work_preview["job"].token.event.is_set():
+                self.work_preview["status"] = "cancelled"
+                self.render_response()
+            if self.say_preview and self.say_preview.get("job") and self.say_preview["job"].token.event.is_set():
+                self.say_preview["status"] = "cancelled"
+                self.refresh_say_window()
             self.update_activity()
             self.relayout()
             self.status.setStringValue_(
                 "Checking whether new evidence warrants another answer…" if event.get("reviewing")
-                else f"Quick and deep assistance started · context {event['revision']}."
+                else f"Say, Code & Answers, and Visuals started · context {event['revision']}."
             )
         elif (kind == "progress" and self.coordinator.event_is_current(event)
               and event["lane"] in self.coordinator.active_lanes):
+            if event["lane"] == "quick" and event["message"].startswith("Reply draft: "):
+                self.hold_say_selection()
+                self.say_preview = {
+                    "job": event["job"], "text": event["message"][13:],
+                    "identity": event["job"].request_id + ":quick",
+                    "session_id": event["job"].snapshot.session_id,
+                    "task_revision": event["job"].snapshot.task_revision,
+                }
+                self.refresh_say_window()
+                self.record_practice_presentation("quick", event["job"])
+            if event["lane"] == "deep" and event["message"].startswith("Work draft: "):
+                self.hold_selected_work_preview()
+                try:
+                    data = json.loads(event["message"][12:])
+                    if not isinstance(data, dict) or not isinstance(data.get("content"), str) or not data["content"]:
+                        return
+                    data["presentation"] = data.get("presentation") if data.get("presentation") in ("code", "text", "json") else "text"
+                    data["title"] = data.get("title") if isinstance(data.get("title"), str) else "Answer"
+                    data["key"] = data.get("key") if isinstance(data.get("key"), str) else "answer"
+                    data["complete"] = data.get("complete") is True
+                except ValueError:
+                    return
+                self.work_preview = {"job": event["job"], "data": data, "status": "streaming"}
+                self.status.setStringValue_("Code & Answers · " + ("Finishing the response…" if data["complete"] else "Streaming draft…"))
+                if self.browser.active_key == GUIDANCE and (not self.browser.frozen or self.held_work_preview):
+                    if not self.output_text().selectedRange().length:
+                        self.refresh_body()
+                        self.update_navigation_controls()
+                self.record_practice_presentation("deep", event["job"])
+                return
             self.status.setStringValue_(event["lane"].capitalize() + ": " + event["message"][:280])
+            if (event["lane"] == "quick" and event["message"].startswith("Reply draft: ")
+                    and self.browser.state.auto_pick and not self.browser.visible):
+                self.browser.select_type(REPLIES, follow=True, automatic=True)
+                self.update_type_list()
             if (
                 event["lane"] == "quick"
                 and event["message"].startswith(("Draft: ", "Reply draft: "))
@@ -966,16 +1299,60 @@ class Controller(NSObject):
                 self.output_title.setStringValue_("Suggested reply · Draft" if reply else "Quick guidance · Draft")
                 retain_text(self.body, event["message"][13 if reply else 7:])
         elif kind in {"result", "error", "cancelled", "unchanged"}:
-            if not self.coordinator.accept(event):
+            accepted = self.coordinator.accept(event)
+            if getattr(self, "practice_log", None):
+                self.practice_log.model_event(event, current=accepted)
+            if not accepted:
                 return
+            self.hold_say_selection()
+            if self.say_preview and self.say_preview.get("job") is event["job"]:
+                if kind in {"error", "cancelled"} and self.say_preview["text"]:
+                    self.say_preview["status"] = kind
+                else:
+                    self.say_preview = None
+            elif kind == "result" and event["job"].lane == "quick":
+                # A new answer may complete without any streamed preview.
+                # Replace an earlier interrupted live draft; held text stays held.
+                self.say_preview = None
+            if event["job"].lane == "quick" and kind != "result":
+                if self.browser.active_key == REPLIES:
+                    self.refresh_body()
+                self.refresh_say_window()
+            self.hold_selected_work_preview()
+            work_finished = event["job"].lane == "deep"
+            if kind == "result" and work_finished and self.work_preview and self.work_preview["job"] is not event["job"]:
+                self.work_preview = None
+            work_preview_changed = bool(work_finished and self.work_preview and self.work_preview["job"] is event["job"])
+            if work_finished:
+                if self.held_work_preview and self.held_work_preview["job"] is event["job"]:
+                    self.held_work_preview["status"] = "finished" if kind == "result" else kind
+                preview = self.work_preview
+                if preview and preview["job"] is event["job"]:
+                    notes = getattr(event.get("response"), "_delivery_notes", [])
+                    missing_notes = any(note.get("reason") == "artifact_annotations_incomplete" for note in notes)
+                    present = any(artifact.id == preview["data"]["key"]
+                                  for artifact in getattr(event.get("response"), "artifacts", []))
+                    if kind == "result" and missing_notes and not present and preview["data"]["complete"]:
+                        preview["status"] = "notes_unavailable"
+                        if self.held_work_preview and self.held_work_preview["job"] is event["job"]:
+                            self.held_work_preview["status"] = "notes_unavailable"
+                    elif kind in {"error", "cancelled"} and preview["data"]["content"]:
+                        preview["status"] = kind
+                        if self.held_work_preview and self.held_work_preview["job"] is event["job"]:
+                            self.held_work_preview["status"] = kind
+                    else:
+                        self.work_preview = None
             if kind == "unchanged" or event.get("duplicate"):
                 # Reaffirm an unchanged in-flight image after a minor task edit,
                 # without creating another output/history entry.
-                latest = self.output_history.latest
-                if latest and latest.session_id == self.context.session_id and not self.demo:
-                    self.image_worker.submit(latest, self.context.session_id, self.context.task_revision)
+                latest = getattr(self, "visual_output", None)
+                visual = getattr(self.coordinator, "category_results", {}).get("visual")
+                if (event["job"].lane == "visual" and visual and latest and latest.session_id == self.context.session_id and not self.demo):
+                    self.image_worker.submit(visual, self.context.session_id, self.context.task_revision)
                 self.status.setStringValue_("Keeping the current answer. " + self.coordinator.last_refresh_reason[:280])
                 self.refresh_passive_views()
+                if work_preview_changed:
+                    self.render_response()
                 return
             if kind == "result":
                 if self.output_text().selectedRange().length:
@@ -987,15 +1364,29 @@ class Controller(NSObject):
                     lane=job.lane, sources=job.snapshot.observations,
                 )
                 self.browser.ingest(entry)
+                if event["response"]._delivery_notes:
+                    self.delivery_diagnostics.append({"request_id": job.request_id, "lane": job.lane,
+                                                      "adjustments": event["response"]._delivery_notes})
+                if self.held_work_preview and self.browser.active_key == GUIDANCE:
+                    self.browser.current.cursor = self.held_work_preview["cursor"]
+                    self.browser.freeze()
+                if any(a.kind in {"image", "diagram"} for a in event["response"].artifacts):
+                    self.visual_output = entry
                 self.notice_text = " ".join(note.get("message", "") for note in event["response"]._delivery_notes if note.get("message"))[:350]
-                if job.lane == "deep" and not self.demo:
+                if job.lane == "visual" and not self.demo:
                     self.image_worker.submit(event["response"], job.snapshot.session_id, job.snapshot.task_revision)
                 self.render_response()
                 self.status.setStringValue_(f"{job.lane.capitalize()} response · {event['elapsed']:.1f}s · context {job.snapshot.revision}.")
             elif kind == "error":
+                self.archive_partial_output(event)
+                self.delivery_diagnostics.append({"request_id": event["job"].request_id,
+                                                  "lane": event["job"].lane, "error": event["message"]})
                 self.notice_text = event["message"][:350]
                 self.render_response()
                 self.status.setStringValue_(event["job"].lane.capitalize() + ": " + event["message"])
+            elif kind == "cancelled":
+                self.archive_partial_output(event)
+                self.render_response()
         elif kind == "notice":
             self.status.setStringValue_(event["message"])
             self.notice_text = event["message"][:350]
@@ -1008,7 +1399,7 @@ class Controller(NSObject):
         if (event.get("cancelled") or job.token.event.is_set() or job.session_id != self.context.session_id
                 or job.task_revision != self.context.task_revision):
             return
-        latest = self.output_history.latest
+        latest = getattr(self, "visual_output", None)
         if not latest or latest.session_id != job.session_id:
             return
         artifacts, changed = resolve_image(latest.artifacts, job, event.get("asset"), event.get("error"))
@@ -1018,10 +1409,14 @@ class Controller(NSObject):
             self.browser.freeze()
         # Publish a new immutable display entry. Older/pinned entries stay exact.
         response = latest.response.model_copy(deep=True)
-        response.artifacts = artifacts
+        response.artifacts = [a for a in artifacts if a.kind in {"image", "diagram"}]
+        response.conversation = []
+        response.summary = ""
         entry = self.output_history.append(response, session_id=latest.session_id, goal=latest.goal, lane="image",
-                                           sources=latest.sources, artifacts=artifacts)
+                                           sources=latest.sources, artifacts=response.artifacts)
         self.browser.ingest(entry)
+        self.visual_output = entry
+        self.coordinator.image_completed(job, event.get("asset"), event.get("error"))
         update_image_memory(self.context, job, event.get("asset"), event.get("error"))
         if self.coordinator.current:
             self.coordinator.current.artifacts, _ = resolve_image(self.coordinator.current.artifacts, job,
@@ -1031,16 +1426,28 @@ class Controller(NSObject):
         self.status.setStringValue_(event.get("error") or f"Generated image ready · {event['seconds']:.1f}s.")
 
     @objc.python_method
+    def queue_capture_filter(self, event):
+        if not self.capture_filter.submit(event, self.capture_generation, self.context.session_id, self.context.goal):
+            self.notice_text = "Capture filter is busy. New captured text was withheld; existing assistance stays available."
+            if event["type"] != "speech":
+                self.screen.invalidate_frame()
+            self.relayout()
+
+    @objc.python_method
     def apply_context_event(self, event):
+        version = event.get("capture_filter_version", "")
         if event["type"] == "speech":
             self.context.add(
-                "speech", event["text"], event["channel"], event["speaker"], at=event["at"], confidence="transcribed"
+                "speech", event["text"], event["channel"], event["speaker"], at=event["at"], confidence="transcribed",
+                capture_filter_version=version, observation_id=event.get("_restored_source_id", ""),
             )
         else:
             if "screen" in event:
                 text, path = event["screen"]
                 self.context.add("screen", text, "screen", image_path=path, confidence="uncertain", at=event.get("at"),
-                                 reading=event.get("reading"), keep_repeats=True)
+                                         reading=event.get("reading"), keep_repeats=True, capture_filter_version=version,
+                                         interrupting=bool(event.get("_interrupting")),
+                                         observation_id=event.get("_restored_source_id", ""))
             if "files" in event:
                 self.context.set_verified_files(event["root"], event["files"])
 
@@ -1052,6 +1459,8 @@ class Controller(NSObject):
 
     @objc.python_method
     def render_response(self):
+        self.hold_say_selection()
+        self.save_recovery_checkpoint(force=True)
         if not self.debug_mode and self.browser.active_key and self.browser.active_key not in {row[0] for row in self.browser.rows()}:
             key = self.browser.actionable()
             if key:
@@ -1066,6 +1475,7 @@ class Controller(NSObject):
         self.update_type_list()
         self.refresh_body()
         self.update_navigation_controls()
+        self.refresh_say_window()
 
     @objc.python_method
     def update_type_list(self):
@@ -1092,9 +1502,9 @@ class Controller(NSObject):
             version = stream.visible or (stream.versions[-1] if stream.versions else None) if stream else None
             artifact = version.artifact if version else None
             kind = artifact.kind if artifact else "image" if stream and stream.status else ""
-            heading = {"code": "Code", "patch": "Changes", "image": "Image", "diagram": "Diagram"}.get(kind, title)
+            heading = title if key in CATEGORY_KEYS else {"code": "Code", "patch": "Changes", "image": "Image", "diagram": "Diagram"}.get(kind, title)
             control.output_heading = heading + (" …" if status == "pending" else " !" if status == "failed" else "")
-            control.output_subtitle = title if heading != title else ""
+            control.output_subtitle = artifact.title if artifact and key in CATEGORY_KEYS else title if heading != title else ""
             control.output_selected = key == self.browser.active_key
             control.newer_count = count
             control.setToolTip_(f"{title} · {count} newer version{'s' if count != 1 else ''}. Select to hold this type's viewing position.")
@@ -1110,6 +1520,9 @@ class Controller(NSObject):
 
     @objc.python_method
     def refresh_passive_views(self):
+        self.hold_say_selection()
+        self.refresh_say_window()
+        self.hold_selected_work_preview()
         if self.output_text().selectedRange().length:
             self.browser.freeze()
             self.update_navigation_controls()
@@ -1139,27 +1552,193 @@ class Controller(NSObject):
         self.pin.setTitle_("Unpin" if self.browser.frozen else "Pin")
         self.version_label.setStringValue_(f"{index + 1} / {count} · {'Held' if self.browser.frozen else 'Live'}" if index >= 0 else "")
         render_ok = not self.code_render_error
-        self.copy.setEnabled_(render_ok and (self.browser.visible is not None or self.browser.active_key in LIVE_DEBUG))
+        self.copy.setEnabled_(self.browser.visible is not None or self.browser.active_key in LIVE_DEBUG)
         self.export.setEnabled_(render_ok and self.browser.visible is not None)
         artifact = self.current_artifact()
         code = bool(artifact and artifact.kind in {"code", "patch"})
         self.annotation.setHidden_(not code)
-        mode = stream.code_view if stream else "diff"
         style = language_info(artifact.language, artifact.path)[1] if code else None
-        current_view = bool(artifact and artifact.kind == "patch" and mode == "current")
-        self.annotation.setEnabled_(bool(style) and not current_view)
+        self.annotation.setEnabled_(bool(style))
         self.annotation.setToolTip_("Show teaching notes as ordinary source comments. Gutter numbers refer to source lines."
                                    if style else "This language has no supported comment syntax; clean source is preserved.")
-        self.copy_notes.setHidden_(not code or current_view)
+        self.copy_notes.setHidden_(not code)
         self.copy_notes.setEnabled_(render_ok and bool(style) and bool(artifact and (artifact.kind == "code" or artifact.diff_context)))
-        self.copy.setTitle_("Copy patch" if artifact and artifact.kind == "patch" and mode == "diff" else "Copy clean")
+        self.copy.setTitle_("Copy patch" if artifact and artifact.kind == "patch" and not artifact.diff_context else "Copy clean")
+        preview = self.current_work_preview()
+        if preview:
+            previous_cursor = self.held_work_preview["cursor"] if self.held_work_preview else stream.cursor
+            self.older.setEnabled_(any(version.id == previous_cursor for version in stream.versions))
+            self.newer.setEnabled_(bool(self.held_work_preview and (self.work_preview or index < count - 1)))
+            self.latest.setEnabled_(True)
+            self.pin.setEnabled_(True)
+            self.version_label.setStringValue_("Draft · Held" if self.held_work_preview else "Draft · Live")
+            self.copy.setTitle_("Copy draft")
+            self.copy.setEnabled_(bool(preview["data"]["content"]))
+            self.copy_notes.setHidden_(True)
+            self.annotation.setHidden_(True)
+            self.export.setEnabled_(False)
+        elif self.browser.active_key == GUIDANCE and self.work_preview:
+            self.latest.setEnabled_(True)
+            self.newer.setEnabled_(bool(stream and stream.position == len(stream.versions) - 1))
         self.update_activity()
+        if self.browser.active_key == REPLIES and self.say_presentation()[2]:
+            self.older.setEnabled_(bool(stream and stream.visible))
+            self.newer.setEnabled_(bool(self.held_say_preview and (self.say_preview or stream.newer_count)))
+            self.latest.setEnabled_(True)
+            self.pin.setEnabled_(True)
+            self.version_label.setStringValue_("Draft · Held" if self.held_say_preview else "Draft · Live")
+            self.copy.setEnabled_(True)
+            self.copy.setTitle_("Copy draft")
+            self.export.setEnabled_(False)
+        if self.recovered_draft and self.recovered_draft["category"] == self.browser.active_key:
+            self.version_label.setStringValue_("Recovered draft · Interrupted")
+            self.latest.setEnabled_(True)
+            self.copy.setTitle_("Copy recovered text")
+            self.copy.setEnabled_(True)
+            self.copy_notes.setHidden_(True)
+            self.annotation.setHidden_(True)
+            self.export.setEnabled_(False)
+
+    @objc.python_method
+    def current_work_preview(self):
+        for name in ("work_preview", "held_work_preview"):
+            candidate = getattr(self, name, None)
+            if candidate:
+                snapshot = candidate["job"].snapshot
+                if snapshot.session_id != self.context.session_id or snapshot.task_revision != self.context.task_revision:
+                    setattr(self, name, None)
+        if self.browser.active_key != GUIDANCE:
+            return None
+        preview = self.held_work_preview or (self.work_preview if not self.browser.frozen else None)
+        if not preview:
+            return None
+        snapshot = preview["job"].snapshot
+        if snapshot.session_id != self.context.session_id or snapshot.task_revision != self.context.task_revision:
+            return None
+        if (preview is not self.held_work_preview and preview["job"].token.event.is_set()
+                and preview["status"] not in {"error", "cancelled", "response_incomplete"}):
+            return None
+        return preview
+
+    @objc.python_method
+    def hold_selected_work_preview(self, force=False):
+        self.current_work_preview()
+        if (self.browser.active_key == GUIDANCE and self.displayed_work_preview and not self.held_work_preview
+                and (force or self.output_text().selectedRange().length)):
+            snapshot = self.displayed_work_preview["job"].snapshot
+            if snapshot.session_id != self.context.session_id or snapshot.task_revision != self.context.task_revision:
+                return
+            self.held_work_preview = {**self.displayed_work_preview, "cursor": self.browser.current.cursor}
+            self.browser.freeze()
 
     @objc.python_method
     def show_frozen_status(self):
         self.status.setStringValue_(f"Selected type held · {self.browser.newer_count} newer versions available. Latest resumes this type.")
         self.update_type_list()
         self.update_navigation_controls()
+        self.refresh_say_window()
+
+    @objc.python_method
+    def say_presentation(self):
+        for name in ("held_say_preview", "say_preview"):
+            preview = getattr(self, name, None)
+            if preview and (preview["session_id"] != self.context.session_id
+                            or preview["task_revision"] != self.context.task_revision
+                            or name == "say_preview" and preview.get("job") and preview["job"].token.event.is_set()
+                            and preview.get("status") not in {"error", "cancelled"}):
+                setattr(self, name, None)
+        stream = self.browser.state.types.get(REPLIES)
+        preview = self.held_say_preview or (self.say_preview if stream and stream.following else None)
+        if preview:
+            return preview["text"], preview["identity"], True
+        output = stream.visible if stream else None
+        if output:
+            return "\n\n——————\n\n".join(reply.text for reply in output.response.conversation), output.parent_id, False
+        if self.recovered_draft and self.recovered_draft["category"] == REPLIES:
+            return self.recovered_draft["text"], "recovered-say", True
+        return "No suggested verbal response yet.", "empty", False
+
+    @objc.python_method
+    def preserve_interrupted_output(self):
+        for preview in (self.say_preview, self.work_preview):
+            if preview and preview.get("job") and preview.get("status", "streaming") == "streaming":
+                preview["status"] = "cancelled"
+                self.archive_partial_output({"type": "cancelled", "job": preview["job"]})
+
+    @objc.python_method
+    def archive_partial_output(self, event):
+        job = event["job"]
+        preview = self.say_preview if job.lane == "quick" else self.work_preview if job.lane == "deep" else None
+        if not preview or preview.get("job") is not job:
+            return
+        data = {"content": preview["text"], "presentation": "text", "complete": False} if job.lane == "quick" else dict(preview["data"])
+        if self.practice_log:
+            self.practice_log.record("partial_output", {"request_id": job.request_id, "lane": job.lane,
+                                                       "status": event["type"], **data},
+                                     question_id=self.practice_log.requests.get(job.request_id), persist=False)
+        if self.session_archive:
+            self.session_archive.record(job.snapshot.session_id, "partial_output", {
+                "request_id": job.request_id, "lane": job.lane, "task_revision": job.snapshot.task_revision,
+                "status": event["type"], **data})
+        self.trace.record("partial_output_retained", request_id=job.request_id, session_id=job.snapshot.session_id,
+                          lane=job.lane, result_chars=len(data["content"]))
+
+    @objc.python_method
+    def hold_say_selection(self, force=False):
+        companion = self.say_window
+        selected = bool(self.browser.active_key == REPLIES and hasattr(self, "body") and self.body.selectedRange().length)
+        selected = selected or bool(companion and companion.window.isVisible() and companion.text.selectedRange().length)
+        if not force and not selected:
+            return
+        stream = self.browser.state.types.get(REPLIES)
+        if stream is None:
+            return
+        if stream.following and self.say_preview and self.say_presentation()[2]:
+            self.held_say_preview = dict(self.say_preview)
+        stream.following = False
+        self.browser.state.auto_pick = False
+
+    @objc.python_method
+    def refresh_say_window(self):
+        if self.say_window:
+            text, identity, draft = self.say_presentation()
+            stream = self.browser.state.types.get(REPLIES)
+            state = "Live" if stream and stream.following else "Held"
+            preview = self.held_say_preview or self.say_preview
+            if draft and preview and preview.get("status") in {"error", "cancelled"}:
+                state = "Interrupted"
+            title = "Say · " + state + (" draft" if draft else "") + " · Over The Shoulder Coder"
+            if self.say_window.window.title() != title:
+                self.say_window.window.setTitle_(title)
+            self.say_window.present(text, identity)
+
+    @objc.python_method
+    def set_say_window_visible(self, visible):
+        self.settings.say_window_visible = bool(visible)
+        stream = self.browser.state.types.get(REPLIES)
+        if visible:
+            self.browser.visible_keys.add(REPLIES)
+            if stream and (stream.cursor is None or stream.following):
+                stream.following = True
+                if stream.versions:
+                    stream.cursor = stream.versions[-1].id
+            if self.say_window and not self.overlay_hidden:
+                self.say_window.window.deminiaturize_(None)
+                self.say_window.window.orderFrontRegardless()
+        else:
+            self.browser.visible_keys.discard(REPLIES)
+            if stream and self.browser.active_key != REPLIES:
+                stream.following = False
+            if self.say_window:
+                self.say_window.window.orderOut_(None)
+        self.controls["say_window"].setState_(int(bool(visible)))
+        if getattr(self, "say_window_menu_item", None):
+            self.say_window_menu_item.setState_(int(bool(visible)))
+        self.refresh_say_window()
+        self.save_recovery_checkpoint(force=True)
+
+    def toggleSayWindow_(self, sender):
+        self.set_say_window_visible(not self.settings.say_window_visible)
 
     @objc.python_method
     def current_artifact(self):
@@ -1184,6 +1763,53 @@ class Controller(NSObject):
     @objc.python_method
     def refresh_body(self):
         key = self.browser.active_key
+        if self.recovered_draft and self.recovered_draft["category"] == key:
+            for view in (self.graph_scroll, self.image_scroll, self.code_scroll, self.code_info):
+                view.setHidden_(True)
+            self.body_scroll.setHidden_(False)
+            self.output_title.setStringValue_(self.recovered_draft["title"] + " · Interrupted draft")
+            retain_text(self.body, self.recovered_draft["text"])
+            return
+        preview = self.current_work_preview()
+        self.displayed_work_preview = preview
+        if preview:
+            data = preview["data"]
+            self.browser.state.auto_pick = False
+            for view in (self.graph_scroll, self.image_scroll, self.code_scroll, self.code_info):
+                view.setHidden_(True)
+            self.body_scroll.setHidden_(False)
+            state = "Held draft" if self.held_work_preview else "Draft"
+            if preview["status"] == "notes_unavailable":
+                state += " · teaching notes unavailable"
+            elif preview["status"] == "response_incomplete":
+                state += " · complete code, unfinished response"
+            elif preview["status"] in {"error", "cancelled"}:
+                state += " · interrupted"
+            elif preview["status"] == "finished":
+                state += " · use Latest for the completed answer"
+            else:
+                state += " · finishing response" if data["complete"] else " · generating"
+            self.output_title.setStringValue_(data["title"] + " · " + state)
+            if data["presentation"] == "code":
+                try:
+                    document, compared = draft_document(preview["job"].snapshot, data, comments=bool(self.annotation.state()))
+                    self.code_text.set_document(document, data.get("language", ""), data.get("path", ""))
+                    self.body_scroll.setHidden_(True)
+                    self.code_scroll.setHidden_(False)
+                    self.code_info.setHidden_(False)
+                    self.code_info.setStringValue_((data.get("path", "") + " · " if data.get("path") else "") +
+                                                  ("Old / New lines · − removed · + added" if compared else "Code draft"))
+                    self.relayout()
+                    return
+                except (ValueError, TypeError, KeyError, AttributeError) as error:
+                    self.delivery_diagnostics.append({"reason": "draft_render_fallback", "error": str(error)})
+            retain_text(self.body, data["content"])
+            font = (A.NSFont.monospacedSystemFontOfSize_weight_(14, A.NSFontWeightRegular)
+                    if data["presentation"] in {"code", "json"} else A.NSFont.systemFontOfSize_(15))
+            current_font = self.body.font()
+            if not current_font or current_font.fontName() != font.fontName() or current_font.pointSize() != font.pointSize():
+                self.body.setFont_(font)
+            return
         stream = self.browser.current
         response = self.displayed_response()
         artifact = self.current_artifact()
@@ -1211,9 +1837,10 @@ class Controller(NSObject):
         show_code = bool(artifact and artifact.kind in {"code", "patch"})
         self.code_scroll.setHidden_(not show_code)
         self.code_info.setHidden_(not show_code)
-        self.diff_selector.setHidden_(not (show_code and artifact.kind == "patch"))
         self.body_scroll.setHidden_(show_diagram or show_image or show_code)
         if show_code:
+            self.output_title.setStringValue_(artifact.title)
+            self.output_title.setToolTip_(artifact.title)
             self.render_code(artifact)
             return
         if key == CONTEXT and self.debug_mode:
@@ -1234,8 +1861,14 @@ class Controller(NSObject):
             text = "Accepted output events\n\n" + "\n\n".join(
                 entry.title() + "\n" + json.dumps(entry.response.model_dump(), ensure_ascii=False, indent=2)
                 for entry in reversed(self.output_history.entries))
+            if self.delivery_diagnostics:
+                text += "\n\nDelivery diagnostics\n\n" + json.dumps(list(self.delivery_diagnostics), ensure_ascii=False, indent=2)
         elif key == REPLIES:
-            text = self.reply_text(self.debug_mode)
+            text = self.reply_text(True) if self.debug_mode else self.say_presentation()[0]
+            if not self.debug_mode and self.say_presentation()[2]:
+                preview = self.held_say_preview or self.say_preview
+                state = "Interrupted draft" if preview and preview.get("status") in {"error", "cancelled"} else "Draft"
+                self.output_title.setStringValue_("Say · " + state)
         elif artifact:
             prefix = ""
             if artifact.kind in {"code", "patch"}:
@@ -1250,36 +1883,43 @@ class Controller(NSObject):
             if artifact.kind == "diagram":
                 self.graph.artifact = artifact
                 self.relayout()
-            text = prefix + (image_error or (artifact.annotated_text() if self.annotation.state() or artifact.kind in {"structured", "image"} else artifact.clean_text()))
+            rendered = artifact.annotated_text() if self.annotation.state() or artifact.kind in {"structured", "image"} else artifact.clean_text()
+            if artifact.kind in {"explanation", "checklist", "structured"} and response:
+                for item in response.artifacts:
+                    if item is not artifact and item.id != "_assistance_plan" and item.kind in {"explanation", "checklist", "structured"}:
+                        rendered += "\n\n" + item.title + "\n" + item.annotated_text()
+            text = prefix + (image_error + "\n\n" + rendered if image_error else rendered)
         elif response:
             text = (response.task + "\n\n" if key == DETAILS else "") + response.summary
             if response.open_questions:
                 text += "\n\n" + "\n".join(response.open_questions)
         elif stream and stream.status:
             text = "The image is being created. Other outputs remain available." if stream.status == "pending" else "Image generation failed. Check Settings or ask Help now to retry."
+            visual = self.coordinator.category_results.get("visual") if key == VISUAL else None
+            if visual:
+                for proposal in visual.artifacts:
+                    if proposal.kind == "image":
+                        text += "\n\n" + proposal.annotated_text()
             if self.debug_mode and stream.error:
                 text += "\n\n" + stream.error
         else:
-            text = "Press Help now for a response, or Start following to work with your screen and conversation. Use Task… to add instructions."
+            text = {VISUAL: "No visualization is needed yet.", GUIDANCE: "Press Help now for the current answer or code. Start following to keep it updated."}.get(key, "Press Help now or Start following to get assistance.")
         retain_text(self.body, text)
         self.body.setFont_(A.NSFont.monospacedSystemFontOfSize_weight_(14, A.NSFontWeightRegular) if artifact and artifact.kind in {"code", "patch"} or self.debug_mode else A.NSFont.systemFontOfSize_(15))
 
     @objc.python_method
     def render_code(self, artifact):
-        stream = self.browser.current
-        mode = stream.code_view if stream else "diff"
-        if artifact.kind == "patch" and not artifact.diff_context:
-            mode = "diff"
-            if stream:
-                stream.code_view = mode
-        self.diff_selector.setSelectedSegment_(("diff", "current", "proposed").index(mode))
-        for index in (1, 2):
-            self.diff_selector.setEnabled_forSegment_(artifact.diff_context is not None, index)
         try:
-            document = artifact_document(artifact, comments=bool(self.annotation.state()), view=mode)
-        except ValueError as error:
+            document = artifact_document(artifact, comments=bool(self.annotation.state()))
+            response = self.displayed_response()
+            for item in response.artifacts if response else []:
+                if item is not artifact and item.id != "_assistance_plan" and item.kind in {"explanation", "checklist", "structured"}:
+                    document.rows.extend([CodeRow("", "note"), CodeRow(item.title, "note"),
+                                          *[CodeRow(line, "note") for line in item.annotated_text().splitlines()]])
+        except (ValueError, TypeError, KeyError) as error:
             self.code_render_error = str(error)
-            document = CodeDocument(rows=[CodeRow("This saved diff cannot be rendered safely: " + str(error), "note")])
+            self.delivery_diagnostics.append({"artifact_id": artifact.id, "reason": "code_render_fallback", "error": str(error)})
+            document = CodeDocument(rows=[CodeRow(line, "code") for line in artifact.content.splitlines()], first_line=None)
         self.code_text.set_document(document, artifact.language, artifact.path)
         basis = {"example": "Example", "observed_fragment": "Observed excerpt", "verified_file": "Selected project snapshot", "discussion": "Suggested code"}[artifact.basis]
         if artifact.basis == "verified_file" and digest(artifact.model_dump()) in self.restored_artifact_keys:
@@ -1291,19 +1931,12 @@ class Controller(NSObject):
             numbering += " · excerpt-relative"
         info = (artifact.path + " · " if artifact.path else "") + basis + " · " + numbering
         if document.diff:
-            info += f" · +{document.added} −{document.removed}"
+            info += f" · −{document.removed} removed · +{document.added} added"
         if self.debug_mode:
             info += " · Sources: " + ", ".join(artifact.source_ids)
         self.code_info.setStringValue_(info)
         self.code_info.setToolTip_("Teaching comments have no source line number and are not included in the clean patch.")
         self.relayout()
-
-    def changeDiffView_(self, sender):
-        stream = self.browser.current
-        if stream:
-            stream.code_view = ("diff", "current", "proposed")[sender.selectedSegment()]
-            self.browser.freeze()
-            self.show_selected_output()
 
     def changeView_(self, sender):
         # Kept as the annotation checkbox action; selecting a type is explicit.
@@ -1337,46 +1970,102 @@ class Controller(NSObject):
 
     def togglePin_(self, sender):
         if self.browser.frozen:
-            self.latestOutput_(None)
+            self.resume_selected_output()
         else:
+            if self.browser.active_key == REPLIES:
+                self.hold_say_selection(force=True)
+            self.hold_selected_work_preview(force=True)
             self.browser.freeze()
             self.show_frozen_status()
 
     @objc.python_method
     def show_selected_output(self):
+        self.recovered_draft = None
+        self.current_work_preview()
+        if self.browser.active_key == GUIDANCE and not self.browser.current.versions and not self.held_work_preview:
+            self.browser.resume()
         self.body.setSelectedRange_((0, 0))
         self.code_text.setSelectedRange_((0, 0))
         for scroll in (self.body_scroll, self.code_scroll, self.graph_scroll, self.image_scroll):
-            scroll.contentView().scrollToPoint_((0, 0))
+            clip = scroll.contentView()
+            beginning = clip.constrainBoundsRect_(NSMakeRect(-1_000_000, -1_000_000, clip.bounds().size.width, clip.bounds().size.height))
+            clip.scrollToPoint_(beginning.origin)
         self.render_response()
         for scroll in (self.body_scroll, self.code_scroll, self.graph_scroll, self.image_scroll):
             scroll.reflectScrolledClipView_(scroll.contentView())
 
     def olderOutput_(self, sender):
+        if self.browser.active_key == REPLIES and self.held_say_preview:
+            self.held_say_preview = None
+            self.browser.freeze()
+            self.show_selected_output()
+            return
+        if self.current_work_preview():
+            cursor = self.held_work_preview["cursor"] if self.held_work_preview else self.browser.current.cursor
+            if not any(version.id == cursor for version in self.browser.current.versions):
+                return
+            self.held_work_preview = None
+            self.browser.current.cursor = cursor
+            self.browser.freeze()
+            self.show_selected_output()
+            return
         if self.browser.move(-1):
             self.show_selected_output()
 
     def newerOutput_(self, sender):
+        if self.browser.active_key == REPLIES and self.held_say_preview:
+            self.held_say_preview = None
+        stream = self.browser.current
+        if self.browser.active_key == GUIDANCE and self.held_work_preview:
+            if stream.position + 1 < len(stream.versions):
+                self.held_work_preview = None
+                self.browser.move(1)
+                self.show_selected_output()
+            elif self.work_preview:
+                self.resume_selected_output()
+            return
+        if self.browser.active_key == GUIDANCE and self.work_preview and stream and stream.position == len(stream.versions) - 1:
+            self.resume_selected_output()
+            return
         if self.browser.move(1):
             self.show_selected_output()
 
     def latestOutput_(self, sender):
+        self.held_say_preview = None
+        if self.say_window:
+            self.say_window.text.setSelectedRange_((0, 0))
+        self.browser.resume_type(REPLIES)
+        self.resume_selected_output()
+
+    @objc.python_method
+    def resume_selected_output(self):
+        if self.browser.active_key == GUIDANCE:
+            self.held_work_preview = None
+        elif self.browser.active_key == REPLIES:
+            self.held_say_preview = None
+            if self.say_window:
+                self.say_window.text.setSelectedRange_((0, 0))
         self.browser.resume()
         self.show_selected_output()
 
     @objc.python_method
     def copy_text(self, explained=False):
+        if self.browser.active_key == REPLIES and not self.debug_mode:
+            return self.say_presentation()[0]
+        if self.recovered_draft and self.recovered_draft["category"] == self.browser.active_key:
+            return self.recovered_draft["text"]
+        preview = self.current_work_preview()
+        if preview:
+            return preview["data"]["content"]
         artifact = self.current_artifact()
         if artifact:
+            if self.code_render_error:
+                return artifact.content
             if artifact.kind == "patch" and artifact.diff_context:
                 if explained:
                     return commented_code(artifact.diff_context.after, artifact.diff_context.annotations,
                                           language=artifact.language, path=artifact.path, first_line=artifact.diff_context.first_line)
-                mode = self.browser.current.code_view
-                if mode == "current":
-                    return artifact.diff_context.before
-                if mode == "proposed":
-                    return artifact.diff_context.after
+                return artifact.diff_context.after
             return artifact.annotated_text() if explained else artifact.clean_text()
         if self.browser.active_key == REPLIES:
             return self.reply_text(debug=explained)
@@ -1386,6 +2075,16 @@ class Controller(NSObject):
         return str(self.body.string())
 
     def copyClean_(self, sender):
+        preview = self.current_work_preview()
+        if preview:
+            pasteboard = A.NSPasteboard.generalPasteboard()
+            pasteboard.clearContents()
+            pasteboard.setString_forType_(preview["data"]["content"], A.NSPasteboardTypeString)
+            note = "teaching notes are unavailable." if preview["status"] == "notes_unavailable" else "response still finishing."
+            if preview["status"] in {"response_incomplete", "error", "cancelled"}:
+                note = "response was interrupted; received text preserved."
+            self.status.setStringValue_("Draft copied · " + note)
+            return
         pasteboard = A.NSPasteboard.generalPasteboard()
         artifact = self.current_artifact()
         if artifact and artifact.kind == "image":
@@ -1404,6 +2103,9 @@ class Controller(NSObject):
         self.status.setStringValue_("Clean artifact copied. Teaching annotations are separate.")
 
     def copyExplained_(self, sender):
+        if self.current_work_preview():
+            self.status.setStringValue_("Teaching comments become available with the completed answer.")
+            return
         pasteboard = A.NSPasteboard.generalPasteboard()
         pasteboard.clearContents()
         pasteboard.setString_forType_(self.copy_text(explained=True), A.NSPasteboardTypeString)
@@ -1414,9 +2116,251 @@ class Controller(NSObject):
         self.task_details_window = TaskDetails.alloc().initWithController_(self)
         self.task_details_window.window.makeKeyAndOrderFront_(None)
 
+    def practice_(self, sender):
+        from otsc.practice_window import PracticeWindow
+
+        try:
+            if self.practice_window is None:
+                self.practice_window = PracticeWindow.alloc().initWithController_(self)
+            self.practice_window.refresh()
+            self.practice_window.window.makeKeyAndOrderFront_(None)
+        except (OSError, ValueError) as error:
+            self.status.setStringValue_("Practice could not be opened: " + redact(str(error))[:240])
+
+    @objc.python_method
+    def refresh_practice(self, notice=""):
+        state = getattr(self, "practice", None)
+        control = getattr(self, "controls", {}).get("practice")
+        if control:
+            control.setTitle_(f"Practice {state.cursor}" if state and state.active else "Practice…")
+            control.setToolTip_("M3 sends the next prepared prompt during practice." if state and state.active
+                                else "Prepared practice sessions, advanced at your own pace.")
+        panel = getattr(self, "practice_window", None)
+        if panel:
+            if notice:
+                panel.notice = notice
+            panel.refresh()
+
+    @objc.python_method
+    def practice_answers_ready(self):
+        state = getattr(self, "practice", None)
+        return not (state and state.active and (not state.cursor or getattr(self, "practice_pending", None)))
+
+    @objc.python_method
+    def store_practice_record(self, row):
+        if self.session_archive and not self.demo and self.settings.local_session_memory:
+            self.session_archive.record(self.context.session_id, "practice", row)
+
+    @objc.python_method
+    def start_practice(self, deck):
+        if self.practice and self.practice.active:
+            self.refresh_practice("Finish the current practice before starting another.")
+            return
+        state = PracticeState(deck=deck.model_copy(deep=True))
+        self.newTask_(None)
+        self.context.set_repo("")
+        self.practice = state
+        state.session_ids.append(self.context.session_id)
+        self.practice_log = PracticeLog(state, self.store_practice_record)
+        self.practice_last_click = -1.0
+        self.context.set_goal("Help with the current prompt and observed workspace. "
+                              "Help with the current interviewer question and my actual observed code and responses.")
+        self.goal.setStringValue_(self.context.goal)
+        self.practice_log.record("started", {"deck_id": deck.id, "title": deck.title})
+        self.checkpoint_if_enabled(force=True)
+        self.refresh_practice("Practice ready. Start following when ready; M3 or Next question sends the first prompt.")
+
+    def practiceNext_(self, sender):
+        self.queue_practice_prompt("question")
+
+    @objc.python_method
+    def send_practice_card(self, card_id):
+        if not self.practice or not self.practice.active:
+            return
+        card = next((c for c in self.practice.available_cards() if c.id == card_id), None)
+        if card is None:
+            return
+        previous = self.practice.sent_card(card_id)
+        if previous:
+            if self.practice_window:
+                self.practice_window.note = card.label + " (already sent)\n" + previous.text
+            self.refresh_practice("Showing the existing fact; no new model request.")
+        else:
+            self.queue_practice_prompt(card.kind, card_id=card_id)
+
+    def practiceFinish_(self, sender):
+        self.queue_practice_prompt("closing")
+
+    @objc.python_method
+    def queue_practice_prompt(self, kind, card_id=""):
+        if not self.practice or not self.practice.active or self.practice_pending:
+            return
+        now = time.monotonic()
+        if now - self.practice_last_click < .4:
+            return
+        try:
+            pending = self.practice.prepare(kind, card_id=card_id)
+        except ValueError as error:
+            self.refresh_practice(str(error))
+            return
+        self.practice_last_click = now
+        self.capture_practice_view("before_" + kind)
+        self.practice_pending = pending, self.context.session_id
+        self.practice_log.record("requested", {"prompt_id": pending.prompt_id, "kind": kind,
+                                               "clicked_at": pending.clicked_at}, question_id=pending.question_id)
+        self.refresh_practice()
+        self.helpNow_(None)
+
+    @objc.python_method
+    def cancel_practice_prompt(self):
+        if getattr(self, "practice_pending", None):
+            if getattr(self, "practice_log", None):
+                self.practice_log.record("pending_cancelled", {"prompt_id": self.practice_pending[0].prompt_id})
+            self.practice_pending = None
+
+    @objc.python_method
+    def commit_practice_prompt(self):
+        pending, session_id = self.practice_pending
+        self.practice_pending = None
+        if not self.practice or not self.practice.active or session_id != self.context.session_id:
+            return False
+        # Flush earlier candidate speech before inserting the new conversational turn.
+        at = max(self.context.clock(), max((o.at for o in self.context.observations), default=0))
+        observation = self.context.add("note", pending.text, "typed", "other_people", at=at,
+                                       observation_id=pending.id, task_edit=False)
+        if observation is None:
+            self.refresh_practice("The question could not be added; it has not advanced.")
+            return False
+        delivered = self.practice.commit(pending, at)
+        self.practice_log.record("delivered", delivered.model_dump(), question_id=delivered.question_id, at=at)
+        if self.practice_window:
+            self.practice_window.note = "" if delivered.kind == "question" else delivered.text
+        if delivered.kind == "closing":
+            self.pause()
+            self.practice_log.record("finished", {"questions_sent": self.practice.cursor})
+            try:
+                save_session(self.make_checkpoint())
+            except (OSError, ValueError) as error:
+                self.refresh_practice("Practice ended; session save failed: " + redact(str(error))[:180])
+            self.export_practice_review(open_review=False)
+            self.refresh_practice("Practice finished. M3 is Context again; following is paused.")
+            return False
+        # This is a deliberate transition to live assistance for the new prompt.
+        self.held_work_preview = self.held_say_preview = None
+        self.body.setSelectedRange_((0, 0))
+        self.code_text.setSelectedRange_((0, 0))
+        if self.say_window:
+            self.say_window.text.setSelectedRange_((0, 0))
+        self.browser.resume_type(WORK)
+        self.browser.resume_type(SAY)
+        self.show_selected_output()
+        self.checkpoint_if_enabled(force=True)
+        self.refresh_practice("Question sent. Speak, code and read at your own pace.")
+        return True
+
+    def practiceMark_(self, sender):
+        self.capture_practice_view("issue", explicit=True)
+        self.checkpoint_if_enabled(force=True)
+        self.refresh_practice("Current question and visible output marked for review.")
+
+    @objc.python_method
+    def practice_visible_text(self, text, scroll):
+        layout, container = text.layoutManager(), text.textContainer()
+        rect, origin = scroll.documentVisibleRect(), text.textContainerOrigin()
+        rect = NSMakeRect(max(0, rect.origin.x - origin.x), max(0, rect.origin.y - origin.y), rect.size.width, rect.size.height)
+        layout.ensureLayoutForBoundingRect_inTextContainer_(rect, container)
+        glyphs = layout.glyphRangeForBoundingRect_inTextContainer_(rect, container)
+        characters, _ = layout.characterRangeForGlyphRange_actualGlyphRange_(glyphs, None)
+        return str(text.textStorage().attributedSubstringFromRange_(characters).string())
+
+    @objc.python_method
+    def capture_practice_view(self, reason, *, explicit=False):
+        if not self.practice or not self.practice.current or not self.practice_log:
+            return
+        try:
+            main_text = ""
+            if not self.code_scroll.isHidden():
+                clip = self.code_scroll.contentView().bounds()
+                visible = [row for row, box in self.code_text.visible_row_rects()
+                           if box.origin.y + box.size.height > clip.origin.y and box.origin.y < clip.origin.y + clip.size.height]
+                main_text = "\n".join(f"{r.marker} {r.new_line or r.old_line or ''} | {r.text}" for r in visible)
+            elif not self.body_scroll.isHidden():
+                main_text = self.practice_visible_text(self.body, self.body_scroll)
+            preview = self.current_work_preview()
+            work_id = (preview["job"].request_id + ":deep" if preview else
+                       self.browser.visible.parent_id if self.browser.visible else "")
+            value = {"reason": reason, "category": self.browser.active_key, "main_title": str(self.output_title.stringValue()),
+                     "main_visible_text": main_text, "main_held": self.browser.frozen, "main_identity": work_id,
+                     "main_window_visible": bool(self.window.isVisible()), "say_identity": self.say_presentation()[1],
+                     "say_window_visible": bool(self.say_window and self.say_window.window.isVisible()),
+                     "say_held": not self.browser.state.types[SAY].following,
+                     "say_visible_text": self.practice_visible_text(self.say_window.text, self.say_window.scroll) if self.say_window else ""}
+            if explicit or self.settings.local_session_memory:
+                directory = practice_directory(self.practice)
+                prefix = "views/" + uuid4().hex
+                self.save_view_image(directory / (prefix + "-work.png"))
+                value["main_image"] = prefix + "-work.png"
+                if self.say_window:
+                    root = self.say_window.root
+                    bitmap = root.bitmapImageRepForCachingDisplayInRect_(root.bounds())
+                    root.cacheDisplayInRect_toBitmapImageRep_(root.bounds(), bitmap)
+                    private_write(directory / (prefix + "-say.png"), bytes(bitmap.representationUsingType_properties_(A.NSBitmapImageFileTypePNG, {})))
+                    value["say_image"] = prefix + "-say.png"
+            self.practice_log.record("view", value)
+        except Exception as error:
+            self.practice_log.record("view_error", {"error_type": type(error).__name__, "reason": reason})
+
+    @objc.python_method
+    def record_practice_presentation(self, lane, job):
+        self.record_practice_visible()
+
+    @objc.python_method
+    def record_practice_visible(self):
+        log = self.practice_log
+        if not log:
+            return
+        identities = []
+        if ((self.say_window and self.say_window.window.isVisible())
+                or (self.window.isVisible() and self.browser.active_key == SAY)):
+            identities.append(self.say_presentation()[1])
+        if self.window.isVisible() and self.browser.active_key == WORK:
+            preview = self.current_work_preview()
+            identities.append(preview["job"].request_id + ":deep" if preview else
+                              self.browser.visible.parent_id if self.browser.visible else "")
+        for identity in identities:
+            request_id, _, lane = identity.rpartition(":")
+            key = request_id, lane
+            if key not in log.first_readable or key in log.first_presented:
+                continue
+            log.first_presented.add(key)
+            log.record("first_visible", {"request_id": request_id, "lane": lane},
+                       question_id=log.requests.get(request_id))
+
+    def practiceReview_(self, sender):
+        self.capture_practice_view("review", explicit=True)
+        self.export_practice_review(open_review=True)
+
+    @objc.python_method
+    def export_practice_review(self, *, open_review):
+        if not self.practice or not self.practice.deliveries or not self.practice_log:
+            return
+        from otsc.practice_review import export_review
+
+        state = self.practice.model_copy(deep=True)
+        rows, omitted = self.practice_log.rows(), self.practice_log.omitted
+        self.refresh_practice("Preparing the private review…")
+        def write():
+            try:
+                path = export_review(state, rows, self.trace.events(), omitted=omitted)
+                event = {"type": "practice_review_ready", "run_id": state.run_id, "path": str(path), "open": open_review}
+            except Exception as error:
+                event = {"type": "practice_review_ready", "run_id": state.run_id, "error": redact(str(error))[:180]}
+            self.events.put(event)
+        threading.Thread(target=write, name="otsc-practice-review", daemon=True).start()
+
     @objc.python_method
     def make_checkpoint(self):
-        return checkpoint(
+        document = checkpoint(
             self.context,
             self.coordinator,
             displayed_artifacts=self.displayed_artifacts,
@@ -1426,6 +2370,11 @@ class Controller(NSObject):
             output_browser=self.browser,
             debug_mode=self.debug_mode,
         )
+        document.view = self.capture_view_state()
+        if self.practice_window:
+            self.practice_window.remember()
+        document.practice = self.practice.model_copy(deep=True) if self.practice else None
+        return document
 
     def saveSession_(self, sender):
         try:
@@ -1436,6 +2385,18 @@ class Controller(NSObject):
             self.status.setStringValue_(
                 "The task session could not be saved. Check available storage and the session size."
             )
+
+    def saveFilterReview_(self, sender):
+        if not self.capture_filter:
+            self.status.setStringValue_("The synthetic demo does not collect capture filter traces.")
+            return
+        directory = Path.home() / "Documents/OTSC Capture Reviews" / (time.strftime("%Y-%m-%d %H-%M-%S") + "-" + uuid4().hex[:4])
+        try:
+            review = self.capture_filter.export_review(directory)
+            A.NSWorkspace.sharedWorkspace().openURL_(A.NSURL.fileURLWithPath_(str(review)))
+            self.status.setStringValue_("Capture filter review saved in Documents/OTSC Capture Reviews.")
+        except (OSError, ValueError) as error:
+            self.status.setStringValue_("Could not save the filter review: " + redact(str(error))[:180])
 
     def openSession_(self, sender):
         self.pause()
@@ -1460,28 +2421,62 @@ class Controller(NSObject):
         active_checkpoint = "autosave-" + self.context.session_id + ".json"
         paths = [p for p in (app_directory() / "sessions").glob("*.json")
                  if not p.is_symlink() and p.name != active_checkpoint]
+        active_directory = getattr(self.options, "recovery_directory", None)
+        paths.extend(p for p in (app_directory() / "recovery").glob("*/current.json")
+                     if not p.is_symlink() and str(p.parent) != active_directory)
         if not paths:
             self.status.setStringValue_("No saved task session is available yet.")
             return
         try:
-            self.restore_session(load_session(max(paths, key=lambda p: p.stat().st_mtime)))
+            latest = max(paths, key=lambda p: p.stat().st_mtime)
+            if latest.parent.parent.name == "recovery":
+                from otsc.recovery import load_recovery
+
+                document = load_recovery(latest.parent)
+            else:
+                document = load_session(latest)
+            self.restore_session(document)
         except (OSError, ValueError):
             self.status.setStringValue_("The latest session could not be restored. Existing work has been kept.")
 
     @objc.python_method
     def restore_session(self, document):
+        self.recovery_saving = True
+        try:
+            self.restore_session_state(document)
+        finally:
+            self.recovery_saving = False
+
+    @objc.python_method
+    def restore_session_state(self, document):
         authorized = self.context.repo_root
         self.pause()
+        self.work_preview = self.held_work_preview = self.displayed_work_preview = None
+        self.recovered_draft = None
         self.context = restore_context(document, authorized_project=authorized)
+        self.practice = document.practice.model_copy(deep=True) if document.practice else None
+        self.practice_log = PracticeLog(self.practice, self.store_practice_record) if self.practice else None
+        if self.practice:
+            self.practice.session_ids.append(self.context.session_id)
+            self.practice_log.record("resumed", {"cursor": self.practice.cursor})
+        if self.practice_window:
+            self.practice_window.note = self.practice_window.notice = ""
+            if self.practice and self.practice.panel:
+                restore_placement(self.practice_window.window, self.practice.panel)
         self.context.observation_sink = self.store_observation
         if self.session_archive and not self.demo and self.settings.local_session_memory:
             self.session_archive.record(self.context.session_id, "restored_session", {"saved_at": document.saved_at})
-            for observation in self.context.observations:
-                self.store_observation(self.context.session_id, observation)
+        self.filter_restore_backlog.clear()
+        if self.settings.capture_filter_enabled and not self.demo:
+            self.filter_restore_backlog.extend(quarantine_legacy_context(self.context))
+        for observation in self.context.observations:
+            self.store_observation(self.context.session_id, observation)
         self.image_worker.cancel()
+        self.visual_output = None
         self.coordinator.context = self.context
         self.context_builder.context = self.context
         self.coordinator.current = document.current
+        self.coordinator.restore_context_state()
         self.coordinator.history = list(document.history)
         self.coordinator.pending = None
         self.coordinator.pending_version = None
@@ -1502,7 +2497,10 @@ class Controller(NSObject):
                 self.output_history.append(document.current, session_id=self.context.session_id, goal=self.context.goal,
                                            lane="saved", sources=self.context.observations, at=document.saved_at,
                                            artifacts=document.displayed_artifacts)
+        self.visual_output = next((entry for entry in reversed(self.output_history.entries)
+                                   if any(a.kind in {"image", "diagram"} for a in entry.response.artifacts)), None)
         self.browser = OutputBrowser(document.output_browser)
+        self.say_preview = self.held_say_preview = None
         if document.output_browser:
             for stream in self.browser.state.types.values():
                 for version in stream.versions:
@@ -1531,11 +2529,44 @@ class Controller(NSObject):
         self.goal.setStringValue_(self.context.goal)
         self.controls["debug"].setState_(int(self.debug_mode))
         self.body.setSelectedRange_((0, 0))
+        view = document.view
+        if view:
+            from otsc.recovery import load_placement
+
+            placement = (load_placement() if getattr(self.options, "recover_session", False) else None) or view.window
+            if placement:
+                restore_placement(self.window, placement)
+            if self.say_window and view.say_window:
+                restore_placement(self.say_window.window, view.say_window)
+            self.set_say_window_visible(view.say_window_visible)
+            if view.say_draft_text:
+                self.held_say_preview = {
+                    "identity": "recovered-say", "text": view.say_draft_text,
+                    "session_id": self.context.session_id, "task_revision": self.context.task_revision,
+                }
+                self.browser.state.types[REPLIES].following = False
+            self.annotation.setState_(int(view.comments))
+            self.composer_open = view.composer_open
+            self.controls["task"].setTitle_("Close task" if self.composer_open else "Task…")
+            self.goal.setStringValue_(view.goal_draft)
+            self.input.setString_(view.context_draft)
+            self.source.selectItemAtIndex_(view.speaker_index)
+            if view.draft_text and view.draft_category in {GUIDANCE, REPLIES}:
+                self.recovered_draft = {"category": view.draft_category, "title": view.draft_title, "text": view.draft_text}
+            self.relayout()
         self.render_response()
+        if view:
+            self.set_click_through(view.click_through)
+            AppHelper.callAfter(self.restore_view_scroll, view)
+        else:
+            self.set_say_window_visible(self.settings.say_window_visible)
         self.trace.record("session_restored", session_id=self.context.session_id, revision=self.context.revision)
         self.status.setStringValue_(
             "Task session restored. Capture is paused; saved proposals need fresh context before reuse."
         )
+        self.refresh_practice("Saved practice restored, paused. The current question has not been sent again.")
+        if self.practice and self.practice.active:
+            self.practice_(None)
 
     def toggleSessionMemory_(self, sender):
         self.settings.local_session_memory = not self.settings.local_session_memory
@@ -1572,21 +2603,32 @@ class Controller(NSObject):
         if alert.runModal() != A.NSAlertSecondButtonReturn:
             return
         from otsc.privacy import app_directory
+        from otsc.recovery import RecoveryWriter, send_heartbeat
 
         if self.session_archive:
             self.session_archive.close()
             self.session_archive = None
+        if self.recovery_writer:
+            self.recovery_writer.close()
+            self.recovery_writer = RecoveryWriter()
+        send_heartbeat(getattr(self.options, "recovery_fd", None), b"D")
+
         directory = app_directory() / "sessions"
         removed = 0
         for pattern in ("task-*.json", "autosave-*.json", "autosave.json", "session-*.jsonl"):
             for path in directory.glob(pattern):
                 path.unlink(missing_ok=True)
                 removed += 1
+        for path in (app_directory() / "recovery").glob("*/*.json"):
+            if path.name in {"current.json", "previous.json"}:
+                path.unlink(missing_ok=True)
+                removed += 1
         self.settings.local_session_memory = False
+        self.settings.recover_stalls = False
         self.memory_menu_item.setState_(0)
         if not self.demo:
             save_settings(self.settings)
-        self.status.setStringValue_(f"Deleted {removed} saved sessions. Automatic session saving is off.")
+        self.status.setStringValue_(f"Deleted {removed} saved sessions. Automatic session saving and recovery are off.")
 
     @objc.python_method
     def checkpoint_if_enabled(self, force=False):
@@ -1603,6 +2645,7 @@ class Controller(NSObject):
         # every 100 ms can be expensive even when there is nothing to save.
         self.checkpoint_at = time.monotonic()
         current = self.coordinator.current
+        practice = getattr(self, "practice", None)
         signature = (
             self.context.session_id,
             self.context.revision,
@@ -1610,6 +2653,8 @@ class Controller(NSObject):
             digest(self.browser.state.model_dump()),
             self.debug_mode,
             self.selected_id,
+            (practice.run_id, practice.cursor, practice.active, len(practice.deliveries),
+             practice.panel.model_dump_json() if practice.panel else "") if practice else None,
         )
         if not force and signature == self.checkpoint_signature:
             return
@@ -1655,19 +2700,23 @@ class Controller(NSObject):
         alert.runModal()
 
     def exportArtifact_(self, sender):
+        if self.current_work_preview() or self.recovered_draft:
+            self.status.setStringValue_("Use Copy draft for completed draft content; file export waits for the completed response.")
+            return
         artifact = self.current_artifact()
         if not self.browser.visible:
             return
         panel = A.NSSavePanel.savePanel()
-        code_projection = artifact and artifact.kind == "patch" and artifact.diff_context and self.browser.current.code_view != "diff"
         suffix = {"diagram": ".svg", "image": ".png", "patch": ".diff", "structured": ".json"}.get(artifact.kind if artifact else "text", ".txt")
-        filename = Path(artifact.path).name if code_projection else Path(artifact.id).name + suffix if artifact else "output.txt"
+        filename = Path(artifact.id).name + suffix if artifact else "output.txt"
         panel.setNameFieldStringValue_(filename)
         if panel.runModal() == A.NSModalResponseOK:
             try:
                 target = Path(str(panel.URL().path()))
                 if artifact and artifact.kind == "image":
                     target.write_bytes(image_path(json.loads(artifact.content)).read_bytes())
+                elif artifact and artifact.kind == "patch":
+                    target.write_text(artifact.content)
                 else:
                     target.write_text(diagram_svg(artifact) if artifact and artifact.kind == "diagram" else self.copy_text())
                 self.status.setStringValue_("Artifact exported.")
@@ -1698,23 +2747,39 @@ class Controller(NSObject):
         )
         for control in self.type_buttons.values():
             control.setNeedsDisplay_(True)
+        if self.say_window:
+            self.say_window.set_click_through(enabled)
         self.relayout()
 
     def toggleVisibility_(self, sender):
         self.overlay_hidden = not self.overlay_hidden
         if self.overlay_hidden:
+            self.practice_was_visible = bool(self.practice_window and self.practice_window.window.isVisible())
+            if self.practice_was_visible:
+                self.practice_window.window.orderOut_(None)
             if self.capture_selector and self.capture_selector.window.isVisible():
                 self.capture_selector.hide()
             self.window.orderOut_(None)
+            if self.say_window:
+                self.say_window.window.orderOut_(None)
         else:
             self.window.deminiaturize_(None)
             self.window.orderFrontRegardless()
+            if self.say_window and self.settings.say_window_visible:
+                self.say_window.window.orderFrontRegardless()
+            if self.practice_window and getattr(self, "practice_was_visible", False):
+                self.practice_window.window.orderFrontRegardless()
 
     @objc.python_method
     def midi_action(self, action):
+        practice = getattr(self, "practice", None)
+        if action == "view_context" and practice and practice.active:
+            self.practiceNext_(None)
+            return
         handlers = {
             "help": self.helpNow_,
             "capture": self.captureNow_,
+            "capture_window": self.captureWindow_,
             "new_task": self.newTask_,
             "visibility": self.toggleVisibility_,
             "older_output": self.olderOutput_,
@@ -1726,6 +2791,9 @@ class Controller(NSObject):
             "click_through": self.toggleClickThrough_,
         }
         debug_views = {"view_context": CONTEXT, "view_files": FILES, "view_history": EVENTS}
+        selector = getattr(self, "capture_selector", None)
+        capture_visible = bool(selector and selector.window.isVisible())
+        target = selector.window if capture_visible else self.window
         if action in handlers:
             handlers[action](None)
         elif action in debug_views:
@@ -1738,16 +2806,16 @@ class Controller(NSObject):
             if key and self.browser.select_type(key):
                 self.show_selected_output()
         elif action in {"left", "right", "up", "down"}:
-            rect = self.window.frame()
+            rect = target.frame()
             dx, dy = {"left": (-50, 0), "right": (50, 0), "up": (0, 50), "down": (0, -50)}[action]
-            self.window.setFrameOrigin_((rect.origin.x + dx, rect.origin.y + dy))
+            target.setFrameOrigin_((rect.origin.x + dx, rect.origin.y + dy))
         elif action == "center":
-            self.window.center()
+            target.center()
         elif action in {"smaller", "bigger"}:
-            rect = self.window.frame()
+            rect = target.frame()
             step = 50 if action == "bigger" else -50
-            minimum = self.window.minSize()
-            self.window.setFrame_display_(
+            minimum = target.minSize()
+            target.setFrame_display_(
                 (
                     rect.origin,
                     (max(minimum.width, rect.size.width + step), max(minimum.height, rect.size.height + step)),
@@ -1764,6 +2832,8 @@ class Controller(NSObject):
             self.cycle_artifact(-1 if action == "previous_artifact" else 1)
         elif action in {"voice_question", "voice_followup"}:
             self.voice_question()
+        if capture_visible and action in {"left", "right", "up", "down", "center", "smaller", "bigger"}:
+            selector.changed()
 
     @objc.python_method
     def cycle_artifact(self, step):
@@ -1772,15 +2842,23 @@ class Controller(NSObject):
 
     @objc.python_method
     def page_output(self, direction):
-        self.browser.freeze()
-        self.update_navigation_controls()
+        self.hold_output_for_reading()
         scroll = self.output_scroll()
         clip = scroll.contentView()
         bounds = clip.bounds()
         limit = max(0, scroll.documentView().bounds().size.height - bounds.size.height)
-        y = max(0, min(limit, bounds.origin.y + direction * max(40, bounds.size.height - 24)))
+        # Keep half of the previous view as context when reading across a boundary.
+        y = max(0, min(limit, bounds.origin.y + direction * bounds.size.height / 2))
         clip.scrollToPoint_((bounds.origin.x, y))
         scroll.reflectScrolledClipView_(clip)
+        self.show_frozen_status()
+
+    @objc.python_method
+    def hold_output_for_reading(self):
+        if self.browser.active_key == REPLIES:
+            self.hold_say_selection(force=True)
+        self.hold_selected_work_preview(force=True)
+        self.browser.freeze()
         self.show_frozen_status()
 
     @objc.python_method
@@ -1833,15 +2911,26 @@ class Controller(NSObject):
     def applicationShouldHandleReopen_hasVisibleWindows_(self, app, visible):
         self.overlay_hidden = False
         self.set_click_through(False)
+        if self.say_window and self.settings.say_window_visible:
+            self.say_window.window.deminiaturize_(None)
+            self.say_window.window.orderFrontRegardless()
         self.window.makeKeyAndOrderFront_(None)
         return True
 
     def newTask_(self, sender):
+        self.recovered_draft = None
+        self.say_preview = self.held_say_preview = None
         self.checkpoint_if_enabled(force=True)
         self.pause()
+        self.practice = self.practice_log = self.practice_pending = None
+        if self.practice_window:
+            self.practice_window.note = self.practice_window.notice = ""
+        self.refresh_practice()
+        self.filter_restore_backlog.clear()
         self.context.goal = ""
         self.context.clear()
         self.image_worker.cancel()
+        self.visual_output = None
         self.goal.setStringValue_("")
         self.input.setString_("")
         self.coordinator.current = self.coordinator.pending = None
@@ -1859,13 +2948,19 @@ class Controller(NSObject):
         self.pin.setTitle_("Pin")
         self.selected_id = ""
         self.browser.clear()
+        self.set_say_window_visible(self.settings.say_window_visible)
         self.notice_text = ""
         self.update_navigation_controls()
         self.render_response()
 
     @objc.python_method
     def load_demo(self, design):
+        self.checkpoint_if_enabled(force=True)
         self.pause()
+        self.practice = self.practice_log = self.practice_pending = None
+        if self.practice_window:
+            self.practice_window.note = self.practice_window.notice = ""
+        self.refresh_practice()
         self.displayed_artifacts = []
         self.artifact_context = None
         self.body.setSelectedRange_((0, 0))
@@ -1877,6 +2972,8 @@ class Controller(NSObject):
         self.coordinator.pinned = False
         self.output_history.clear()
         self.browser.clear()
+        self.say_preview = self.held_say_preview = None
+        self.set_say_window_visible(self.settings.say_window_visible)
         seed_demo(self.context, design=design)
         self.goal.setStringValue_(self.context.goal)
         self.window.setTitle_("Over The Shoulder Coder · Synthetic demo")
@@ -1899,6 +2996,13 @@ class Controller(NSObject):
     def shutdown(self):
         if self.closed:
             return
+        from otsc.recovery import send_heartbeat
+
+        send_heartbeat(getattr(self.options, "recovery_fd", None), b"Q")
+        self.remember_window()
+        self.save_recovery_checkpoint(force=True)
+        if self.recovery_writer:
+            self.recovery_writer.close()
         self.closed = True
         if getattr(self, "ui_heartbeat_timer", None):
             self.ui_heartbeat_timer.invalidate()
@@ -1909,6 +3013,8 @@ class Controller(NSObject):
         self.timer.invalidate()
         self.coordinator.close()
         self.context_builder.close()
+        if self.capture_filter:
+            self.capture_filter.close()
         self.image_worker.close()
         if self.midi:
             self.midi.close()
@@ -1922,6 +3028,10 @@ class Controller(NSObject):
         if self.capture_selector:
             self.capture_selector.dispose()
             self.capture_selector = None
+        if self.say_window:
+            self.say_window.dispose()
+        if self.practice_window:
+            self.practice_window.dispose()
         if not self.demo:
             self.settings.goal = self.context.goal
             rect = self.window.frame()

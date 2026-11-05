@@ -1,16 +1,18 @@
 """Conventional source comments and editor rows, separate from canonical code."""
 
 import bisect
+import json
 import re
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import PurePosixPath
+from types import SimpleNamespace
 
 from pygments.lexers import get_lexer_by_name, get_lexer_for_filename
 from pygments.token import Comment, String
 from pygments.util import ClassNotFound
 
-from otsc.diff_rendering import CodeDocument, CodeRow, parse_diff
+from otsc.diff_rendering import CodeDocument, CodeRow, parse_diff, render_diff
 
 STYLES = {
     **dict.fromkeys(("python", "py", "python3", "bash", "sh", "shell", "zsh", "ruby", "rb", "perl", "r", "yaml", "yml", "toml", "dockerfile", "makefile", "powershell", "ps1", "terraform", "hcl"), ("#", "")),
@@ -153,16 +155,12 @@ def commented_code(code, annotations=(), *, language="", path="", first_line=1):
     return result
 
 
-def artifact_document(artifact, *, comments=True, view="diff"):
+def artifact_document(artifact, *, comments=True):
     context = artifact.diff_context
     if artifact.kind == "code":
         return code_document(artifact.content, artifact.annotations, language=artifact.language, path=artifact.path,
                              first_line=None if artifact.basis == "observed_fragment" else 1, comments=comments)
     first_line = context.first_line if context else None if artifact.basis == "observed_fragment" else 1
-    if context and view in {"current", "proposed"}:
-        return code_document(context.before if view == "current" else context.after,
-                             context.annotations if view == "proposed" else (), language=artifact.language, path=artifact.path,
-                             first_line=first_line, comments=comments and view == "proposed")
     document = parse_diff(artifact.content, path=artifact.path, first_line=first_line)
     if comments:
         style = language_info(artifact.language, artifact.path)[1]
@@ -175,3 +173,39 @@ def artifact_document(artifact, *, comments=True, view="diff"):
             rows.append(row)
         document.rows = rows
     return document
+
+
+def draft_document(snapshot, data, *, comments=False):
+    """Compare received code against its cited source without waiting for notes."""
+    from otsc.workspace import cached_diff_base
+
+    if data.get("completed_response"):
+        from otsc.models import Assistance
+        from otsc.output_categories import primary_work
+        response = Assistance.model_validate(data["completed_response"])
+        artifact = primary_work(response.artifacts)
+        if artifact is None:
+            raise ValueError("Completed draft has no working artifact")
+        document = artifact_document(artifact, comments=comments)
+        for item in response.artifacts:
+            if item is not artifact and item.id != "_assistance_plan" and item.kind in {"explanation", "checklist", "structured"}:
+                document.rows.extend([CodeRow("", "note"), CodeRow(item.title, "note"),
+                                      *[CodeRow(line, "note") for line in item.annotated_text().splitlines()]])
+        return document, bool(document.diff)
+
+    path, language = data.get("path", ""), data.get("language", "")
+    before, first = None, None
+    if data.get("basis") == "verified_file":
+        before, first = json.loads(snapshot.verified_files).get(path), 1
+    elif data.get("basis") == "observed_fragment":
+        baseline = cached_diff_base(snapshot, SimpleNamespace(path=path, source_ids=data.get("source_ids", [])))
+        if baseline:
+            before, first = baseline.content, baseline.first_line
+    # A growing replacement cannot establish which unseen old lines were removed.
+    # Show received code immediately, then the full diff as soon as its content
+    # is complete; teaching annotations and response metadata may still be arriving.
+    if before is not None and data.get("complete"):
+        patch, document = render_diff(before, data["content"], path=path, first_line=first)
+        if patch:
+            return document, True
+    return code_document(data["content"], language=language, path=path, first_line=first, comments=False), False

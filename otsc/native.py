@@ -122,8 +122,17 @@ def popup(parent, items, selected=None, target=None, action=None):
     return view
 
 
+class ReadingScrollView(A.NSScrollView):
+    def scrollWheel_(self, event):
+        if event.scrollingDeltaX() or event.scrollingDeltaY():
+            callback = getattr(self, "on_user_scroll", None)
+            if callback:
+                callback()
+        objc.super(ReadingScrollView, self).scrollWheel_(event)
+
+
 def scroll_text(parent, *, editable=False, monospace=False):
-    scroll = A.NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, 400, 300))
+    scroll = ReadingScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, 400, 300))
     scroll.setHasVerticalScroller_(True)
     scroll.setAutohidesScrollers_(True)
     scroll.setBorderType_(A.NSBezelBorder)

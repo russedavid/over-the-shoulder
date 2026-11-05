@@ -42,13 +42,14 @@ class OutputVersion(Record):
 class OutputType(Record):
     key: str
     label: str
-    kind: Literal["artifact", "guidance", "replies", "details"]
+    kind: Literal["artifact", "guidance", "replies", "details", "work", "visual"]
     debug: bool = False
     versions: list[OutputVersion] = Field(default_factory=list, max_length=MAX_OUTPUTS + 1)
     cursor: str | None = None
     following: bool = False
     status: str = ""
     error: str = ""
+    # Retained only for loading older checkpoints; the UI always renders the diff.
     code_view: Literal["diff", "current", "proposed"] = "diff"
 
     @property
@@ -78,6 +79,7 @@ class BrowserState(Record):
     last_actionable: str = ""
     last_artifact: str = ""
     auto_pick: bool = True
+    category_version: int = 0
 
     @model_validator(mode="after")
     def valid_types(self):
@@ -99,6 +101,7 @@ class BrowserState(Record):
 class OutputBrowser:
     def __init__(self, state=None):
         self.state = state.model_copy(deep=True) if state else BrowserState()
+        self.visible_keys = set()
 
     @property
     def active_key(self):
@@ -125,7 +128,7 @@ class OutputBrowser:
         return self.current.newer_count if self.current else 0
 
     def rows(self, debug=False):
-        groups = {"artifact": 0, "replies": 1, "guidance": 2, "details": 3}
+        groups = {"artifact": 0, "replies": 1, "guidance": 2, "details": 3, "work": 0, "visual": 0}
         available = [value for value in self.state.types.values() if debug or not value.debug]
         available.sort(key=lambda value: (value.debug, groups[value.kind]))
         result = [(value.key, value.label, value.newer_count, value.status) for value in available]
@@ -139,7 +142,7 @@ class OutputBrowser:
             if len(self.state.types) >= MAX_TYPES:
                 # Keep the active output; bound very long sessions with many
                 # retired task-defined names by evicting the oldest inactive type.
-                candidates = [value for value in self.state.types.values() if value.key != self.active_key]
+                candidates = [value for value in self.state.types.values() if value.key != self.active_key and value.key not in getattr(self, "protected_keys", ())]
                 oldest = min(candidates, key=lambda value: value.versions[-1].at if value.versions else 0)
                 del self.state.types[oldest.key]
             stream = self.state.types[key] = OutputType(key=key, label=label, kind=kind, debug=debug)
@@ -149,19 +152,21 @@ class OutputBrowser:
             for artifact in content["artifacts"]:
                 artifact.pop("source_ids", None)
                 artifact.pop("title", None)
+                if kind in {"work", "visual"}:
+                    artifact.pop("id", None)
                 if artifact["kind"] in {"image", "structured"}:
                     try:
                         artifact["content"] = json.loads(artifact["content"])
                     except ValueError:
                         pass
-            if kind == "artifact":
+            if kind in {"artifact", "visual"} or kind == "work" and content["artifacts"]:
                 content = content["artifacts"]
             elif kind == "replies":
                 source_map = {source.id: source for source in entry.sources}
                 content = [{**reply.model_dump(exclude={"source_id"}),
                             "source": source_map[reply.source_id].model_dump(exclude={"id", "at", "image_path"})
                             if reply.source_id in source_map else None} for reply in response.conversation]
-            elif kind == "guidance":
+            elif kind in {"guidance", "work"}:
                 content = {"summary": response.summary, "open_questions": response.open_questions}
             signature = digest(content)
         if stream.versions and stream.versions[-1].signature == signature:
@@ -172,7 +177,7 @@ class OutputBrowser:
                                 sources=[source.model_copy(update={"image_path": ""}, deep=True) for source in entry.sources if source.id in cited])
         held = stream.visible
         stream.versions.append(version)
-        if key == self.active_key and (stream.following or stream.cursor is None):
+        if (key == self.active_key or key in self.visible_keys) and (stream.following or stream.cursor is None):
             stream.cursor = version.id
         stream.versions = stream.versions[-MAX_OUTPUTS:]
         if held and stream.cursor == held.id and all(item.id != held.id for item in stream.versions):
@@ -227,7 +232,7 @@ class OutputBrowser:
     def select_type(self, key, *, follow=False, automatic=False):
         if key not in self.state.types and key not in LIVE_DEBUG:
             return False
-        if self.current and key != self.active_key:
+        if self.current and key != self.active_key and self.active_key not in self.visible_keys:
             self.current.following = False
         self.state.active_key = key
         stream = self.current
@@ -260,6 +265,17 @@ class OutputBrowser:
         if self.current:
             return self.select_type(self.active_key, follow=True)
         return False
+
+    def resume_type(self, key):
+        """Resume a visible companion category without changing the main selection."""
+        stream = self.state.types.get(key)
+        if stream is None:
+            return False
+        if stream.versions:
+            stream.cursor = stream.versions[-1].id
+        stream.following = True
+        self.state.auto_pick = False
+        return True
 
     def cycle_type(self, step, *, debug=False):
         keys = [row[0] for row in self.rows(debug)]

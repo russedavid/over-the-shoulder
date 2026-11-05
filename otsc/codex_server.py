@@ -1,7 +1,8 @@
 """Persistent local stdio Codex transports with ephemeral, tool-free turns.
 
-One process per worker role keeps OCR/context/answers independent. No listener,
-credential copy, API key, user plugin, or conversation-history reuse is involved.
+One process per worker role keeps OCR/context/answers independent. Answer lanes
+retain bounded task conversations; perception stays isolated. No network listener,
+credential copy, API key, or user plugin is involved.
 """
 
 import atexit
@@ -18,6 +19,8 @@ from uuid import uuid4
 
 from otsc.models import decode_json
 from otsc.privacy import redact
+from otsc.provider_status import check_provider, provider_identity, remember_failure
+from otsc.request_context import CONTEXT_GUIDANCE, Conversation
 from otsc.streaming import string_preview
 from otsc.telemetry import digest, record_progress
 
@@ -26,7 +29,6 @@ DISABLED_FEATURES = (
     "multi_agent", "multi_agent_v2", "apps", "enable_mcp_apps", "memory_tool", "memories", "browser_use",
     "image_generation", "tool_search", "request_permissions_tool", "shell_snapshot",
 )
-
 MAX_EVENT_BYTES = 32 * 1024 * 1024
 LARGE_EVENT_BYTES = 2_000_000
 _cleanup_threads = []
@@ -125,6 +127,9 @@ class CodexServer:
         self.messages = queue.Queue()
         self.identity = None
         self.serial = 0
+        self.conversation = Conversation()
+        self.conversation_thread = None
+        self.warmup_token = None
 
     def close(self, identity=None, *, wait=True):
         with self.state_lock:
@@ -134,6 +139,8 @@ class CodexServer:
             stderr, self.stderr = self.stderr, None
             directory, self.directory = self.directory, None
             self.identity = None
+            self.conversation.clear()
+            self.conversation_thread = None
         terminate_process(proc)
         if not (proc or stderr or directory):
             return
@@ -207,53 +214,95 @@ class CodexServer:
                                  "capabilities": {"experimentalApi": True}}, token, deadline, [])
         self._send({"method": "initialized"})
 
-    def generate(self, choice, lane, token, progress, *, schema, system, prompt, picture=None):
-        while not self.lock.acquire(timeout=.1):
-            token.check()
+    def invalidate_context(self, snapshot=None):
+        with self.state_lock:
+            if snapshot is None or self.conversation.belongs_to(snapshot):
+                self.close(wait=False)
+
+    def generate(self, choice, lane, token, progress, *, schema, system, prompt, picture=None,
+                 snapshot=None, prepare_only=False):
+        if prepare_only:
+            if not self.lock.acquire(blocking=False):
+                return {}, ""
+            self.warmup_token = token
+        else:
+            if self.warmup_token is not None:
+                self.warmup_token.cancel()
+            while not self.lock.acquire(timeout=.1):
+                token.check()
         identity, thread = uuid4().hex, None
+        started = time.monotonic()
         try:
             token.check()
-            deadline = time.monotonic() + 240
+            check_provider(provider_identity(choice))
+            if self.proc is None:
+                self.conversation.clear()
+                self.conversation_thread = None
+            deadline = time.monotonic() + (30 if prepare_only else 240)
             self._start(token, deadline)
+            packet = self.conversation.prepare(snapshot, choice, lane, system, schema, prompt, picture=bool(picture))
+            if prepare_only and (not packet.reusable or self.conversation.reference_sent):
+                return {}, ""
             self.identity = identity
             token.on_cancel(lambda: self.close(identity, wait=False))
             config = {"features.fast_mode": choice.fast_mode}
             if choice.reasoning:
                 config["model_reasoning_effort"] = choice.reasoning
             deferred = []
-            result = self._rpc("thread/start", {
+            if packet.reset_reason and self.conversation_thread:
+                self._rpc("thread/unsubscribe", {"threadId": self.conversation_thread}, token, deadline, deferred)
+                self.conversation_thread = None
+            if not self.conversation_thread:
+                result = self._rpc("thread/start", {
                 "cwd": self.directory.name, "model": choice.model, "modelProvider": "openai",
                 "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": True,
-                "baseInstructions": system,
+                "baseInstructions": system + (CONTEXT_GUIDANCE if packet.data is not None else ""),
                 "developerInstructions": "Use only the supplied immutable evidence. Tools, host actions, file edits and network access are unavailable. Return the structured response only.",
                 "config": config, "serviceTier": "fast" if choice.fast_mode else "default",
-            }, token, deadline, deferred)
-            if result.get("approvalPolicy") != "never" or result.get("sandbox", {}).get("type") != "readOnly":
-                raise RuntimeError("Codex did not honor the read-only assistance boundary")
-            if result.get("modelProvider") != "openai" or not result.get("thread", {}).get("ephemeral"):
-                raise RuntimeError("Codex did not create an ephemeral OpenAI session")
-            thread = result["thread"]["id"]
-            inputs = [{"type": "text", "text": prompt}]
+                }, token, deadline, deferred)
+                if result.get("approvalPolicy") != "never" or result.get("sandbox", {}).get("type") != "readOnly":
+                    raise RuntimeError("Codex did not honor the read-only assistance boundary")
+                if result.get("modelProvider") != "openai" or not result.get("thread", {}).get("ephemeral"):
+                    raise RuntimeError("Codex did not create an ephemeral OpenAI session")
+                self.conversation_thread = result["thread"]["id"]
+            thread = self.conversation_thread
+            current = ('{"request_kind":"prepare_context"}' if prepare_only else packet.current)
+            message = (("REFERENCE\n" + packet.reference + "\n\n") if packet.reference and not self.conversation.reference_sent else "")
+            message += ("CURRENT\n" if packet.data is not None else "") + current
+            inputs = [{"type": "text", "text": message}]
             if picture:
                 inputs.append({"type": "image", "url": "data:image/png;base64," + picture})
             record_progress(progress, "provider_request", provider="codex", model=choice.model,
                             reasoning=choice.reasoning, requested_service_tier="fast" if choice.fast_mode else "standard",
-                            transport="app-server", prompt_hash=digest(system + prompt), schema_hash=digest(schema))
+                            transport="app-server", prompt_hash=digest(system + message), schema_hash=digest(schema),
+                            conversation_turns=self.conversation.turns, context_action=packet.reset_reason or "reused",
+                            preparation=prepare_only)
+            dispatched = time.monotonic()
             turn = self._rpc("turn/start", {"threadId": thread, "input": inputs, "outputSchema": schema,
                                            "approvalPolicy": "never", "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
                                            "model": choice.model, "effort": choice.reasoning or None,
                                            "serviceTierForTurn": "fast" if choice.fast_mode else "default"},
                              token, deadline, deferred)["turn"]["id"]
-            text, preview, usage = "", "", {}
-            parser = getattr(progress, "preview_parser", string_preview)
+            text, preview, usage, first_answer = "", "", {}, False
+            context_window = None
+            parser = (lambda _: "") if prepare_only else getattr(progress, "preview_parser", string_preview)
             while True:
                 event = deferred.pop(0) if deferred else self._next(token, deadline)
                 params = event.get("params", {})
-                if params.get("threadId") != thread or params.get("turnId", turn) != turn:
-                    continue
                 method = event.get("method")
                 if method == "otsc/largeEvent":
                     record_progress(progress, "provider_large_event", **params)
+                    continue
+                if method == "account/rateLimits/updated":
+                    limits = params.get("rateLimits", {})
+                    for window in ("primary", "secondary"):
+                        quota = limits.get(window) or {}
+                        if isinstance(quota.get("usedPercent"), (int, float)):
+                            record_progress(progress, "provider_quota", quota_limit_id=limits.get("limitId", "codex"),
+                                            quota_window=window, quota_used_percent=quota["usedPercent"],
+                                            quota_window_minutes=quota.get("windowDurationMins"), quota_resets_at=quota.get("resetsAt"))
+                    continue
+                if params.get("threadId") != thread or params.get("turnId", turn) != turn:
                     continue
                 if method in {"item/started", "item/completed"}:
                     item = params.get("item", {})
@@ -262,33 +311,67 @@ class CodexServer:
                     if method == "item/completed" and item.get("type") == "agentMessage":
                         text = item.get("text", text)
                 elif method == "item/agentMessage/delta":
-                    text += params.get("delta", "")
+                    delta = params.get("delta", "")
+                    if delta and not first_answer:
+                        first_answer = True
+                        record_progress(progress, "provider_first_answer", first_answer_ms=round((time.monotonic() - dispatched) * 1000),
+                                        setup_ms=round((dispatched - started) * 1000), preparation=prepare_only)
+                    text += delta
                 elif method == "thread/tokenUsage/updated":
-                    usage = params.get("tokenUsage", {}).get("last", {})
+                    counters = params.get("tokenUsage", {})
+                    usage = counters.get("last", {})
+                    if isinstance(counters.get("modelContextWindow"), int):
+                        context_window = counters["modelContextWindow"]
                 elif method == "turn/completed":
                     ended = params["turn"]
                     if ended.get("status") != "completed":
                         raise RuntimeError("Codex turn did not complete: " + redact(str(ended.get("error") or ended.get("status")))[:500])
                     break
-                if len(text) > 200000:
-                    raise RuntimeError("Codex response exceeded the app's size limit")
+                oversized = len(text) > 200000
+                if oversized:
+                    text = text[:200000]
                 current = parser(text)
                 if current and current != preview:
                     preview = current
                     progress("Draft: " + preview)
+                if oversized:
+                    from otsc.provider_status import ResponseIncomplete
+
+                    raise ResponseIncomplete("Codex response exceeded the app's size limit; received text remains available.")
             token.check()
             if usage:
-                record_progress(progress, "provider_usage", **{target: usage[key] for key, target in
+                record_progress(progress, "provider_usage", model_context_window=context_window, **{target: usage[key] for key, target in
                                 (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"), ("cachedInputTokens", "cached_tokens"))
                                 if isinstance(usage.get(key), int)})
             result = decode_json(text)
-            self._rpc("thread/unsubscribe", {"threadId": thread}, token, deadline, [])
+            if prepare_only:
+                decision = result.get("decision", result)
+                inactive = decision.get("answer_needed") is False or result.get("needed") is False
+                if not inactive or result.get("outputs") or result.get("response") or result.get("visual"):
+                    raise RuntimeError("Context preparation returned an unexpected assistance proposal")
+                self.conversation.reference_sent = True
+                self.conversation.prepared = True
+                record_progress(progress, "context_prepared", duration_ms=round((time.monotonic() - started) * 1000))
+            elif packet.reusable:
+                self.conversation.commit(packet, text)
+            if not packet.reusable:
+                self._rpc("thread/unsubscribe", {"threadId": thread}, token, deadline, [])
+                self.conversation_thread = None
             self.identity = None
             return result, text
-        except Exception:
+        except Exception as error:
+            message = str(error).lower()
+            if "401" in message or "authentication" in message or "not logged in" in message:
+                remember_failure(provider_identity(choice), 401)
+            elif "402" in message or "insufficient_quota" in message:
+                remember_failure(provider_identity(choice), 402)
+            elif "429" in message or "rate limit" in message:
+                remember_failure(provider_identity(choice), 429)
             self.close()
             raise
         finally:
+            if self.warmup_token is token:
+                self.warmup_token = None
             self.identity = None
             self.lock.release()
 
@@ -297,10 +380,13 @@ _servers = {}
 _servers_lock = threading.Lock()
 
 
-def server_for(lane):
+def server_for(lane, scope=""):
     with _servers_lock:
         # Fixed worker roles bound resource use; no arbitrary model-keyed pool.
-        key = lane if lane in {"quick", "deep", "ocr", "context_builder", "planner"} else "deep"
+        key = lane if lane in {"quick", "deep", "visual", "ocr", "context_builder", "planner", "screen_filter", "audio_filter", "annotation_repair"} else "deep"
+        scope = {"low": "fast", "medium": "preferred"}.get(scope, scope)
+        if scope in {"fast", "preferred"} and key in {"quick", "deep", "planner", "annotation_repair"}:
+            key = (key, scope)
         if key not in _servers:
             _servers[key] = CodexServer()
         return _servers[key]

@@ -35,17 +35,41 @@ class ScreenCapture:
         self.accepted_path = ""
         self.frame_hashes = {}
 
-    def capture(self, region=None, *, keep_image=False, on_captured=None, full_resolution=False, skip_unchanged=False):
+    def capture(self, region=None, *, keep_image=False, on_captured=None, on_region_changed=None,
+                full_resolution=False, skip_unchanged=False):
         import pyautogui
 
-        if region is None and sys.platform == "darwin":
+        selected = tuple(region) if region is not None else None
+        recovered = False
+        if sys.platform == "darwin":
             import Quartz
 
-            # An explicit primary rectangle keeps Pillow/screencapture on one
-            # output image instead of leaving extra files for other displays.
-            bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
-            region = tuple(int(n) for n in (*bounds.origin, *bounds.size))
-        image = pyautogui.screenshot(region=region)
+            def primary_region():
+                bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+                return tuple(int(n) for n in (*bounds.origin, *bounds.size))
+
+            # Try the saved area unchanged. Resolve the primary only when it is
+            # selected by default or a failed capture needs its one retry.
+            region = selected if selected is not None else primary_region()
+        for attempt in range(2):
+            try:
+                image = pyautogui.screenshot(region=region)
+                break
+            except Exception as error:
+                if attempt == 0 and selected is not None and sys.platform == "darwin":
+                    primary = primary_region()
+                    if tuple(region) != primary:
+                        region, recovered = primary, True
+                        continue
+                status = (f" (exit {error.returncode})" if hasattr(error, "returncode")
+                          else ": " + redact(str(error)).rstrip(".")[:200])
+                raise RuntimeError(
+                    f"macOS screen capture failed{status}. "
+                    "Check Screen Recording access for Terminal and the selected capture area. "
+                    "Audio and existing context remain available."
+                ) from error
+        if recovered and on_region_changed:
+            on_region_changed(region)
         if on_captured:
             on_captured()
         signature = hashlib.sha256(repr((region, image.size, image.mode)).encode() + image.tobytes()).hexdigest()

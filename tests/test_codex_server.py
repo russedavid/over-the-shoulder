@@ -14,10 +14,11 @@ from otsc.settings import Settings
 class FakeServer(CodexServer):
     """The real RPC/event consumer against a deterministic local peer."""
 
-    def __init__(self, *, tool=False, disconnect=False, hold=False):
+    def __init__(self, *, tool=False, disconnect=False, hold=False, answer=None):
         super().__init__()
         self.sent = []
         self.tool, self.disconnect, self.hold = tool, disconnect, hold
+        self.answer = answer
         self.closes = 0
         self.starts = 0
 
@@ -59,7 +60,8 @@ class FakeServer(CodexServer):
             elif self.tool:
                 event("item/started", item={"type": "commandExecution", "command": "blocked"})
             elif not self.hold:
-                for delta in ('{"summary":"Keep ', 'zero distinct."}'):
+                chunks = ('{"summary":"Keep ', 'zero distinct."}') if self.answer is None else (json.dumps(self.answer),)
+                for delta in chunks:
                     event("item/agentMessage/delta", delta=delta)
                 event(
                     "thread/tokenUsage/updated",
@@ -69,6 +71,30 @@ class FakeServer(CodexServer):
 
 
 class CodexStreamingTests(unittest.TestCase):
+    def test_quota_notifications_record_only_capacity_metadata_without_extra_requests(self):
+        class QuotaServer(FakeServer):
+            def _send(self, message):
+                if message["method"] == "turn/start":
+                    self.messages.put({"method": "account/rateLimits/updated", "params": {
+                        "accountId": "private-account", "email": "private@example.invalid",
+                        "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 63, "windowDurationMins": 10080,
+                                      "resetsAt": 1793632865}, "credits": {"balance": "private-balance"}}}})
+                super()._send(message)
+        class Progress:
+            def __init__(self):
+                self.records = []
+            def __call__(self, message):
+                pass
+            def record(self, event, **fields):
+                self.records.append((event, fields))
+        server, progress = QuotaServer(), Progress()
+        server.generate(Settings().quick, "quick", Cancellation(), progress, schema={}, system="System", prompt="Synthetic")
+        record = next(fields for event, fields in progress.records if event == "provider_quota")
+        self.assertEqual(record["quota_used_percent"], 63)
+        self.assertEqual(record["quota_window_minutes"], 10080)
+        self.assertNotIn("private", json.dumps(progress.records))
+        self.assertNotIn("account/rateLimits/read", [message["method"] for message in server.sent])
+
     def test_startup_clears_user_integrations_and_never_inherits_api_credentials(self):
         cmd = server_command("codex")
         for item in (

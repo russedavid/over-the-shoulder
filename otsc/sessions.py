@@ -6,12 +6,13 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from otsc.context import ContextStore
 from otsc.models import Artifact, Assistance, ContextItem, Observation, ObservedFile, Record, safe_relative_path
 from otsc.output_browser import BrowserState
 from otsc.output_history import MAX_OUTPUTS, OutputSnapshot
+from otsc.practice import PracticeState
 from otsc.privacy import app_directory, atomic_private_write, redact
 from otsc.window_state import ViewCheckpoint
 
@@ -19,6 +20,7 @@ MAX_CHECKPOINT_BYTES = 64_000_000
 
 
 class ContextCheckpoint(Record):
+    capture_filter_version: str = ""
     goal: str = Field(max_length=200_000)
     project_hint: str = Field(max_length=2000)
     observations: list[Observation] = Field(max_length=1000)
@@ -53,6 +55,16 @@ class SessionDocument(Record):
     output_browser: BrowserState | None = None
     debug_mode: bool = False
     view: ViewCheckpoint | None = None
+    practice: PracticeState | None = None
+
+    @field_validator("practice", mode="before")
+    @classmethod
+    def optional_practice(cls, value):
+        try:
+            return PracticeState.model_validate(value) if value is not None else None
+        except (ValueError, TypeError):
+            # Damaged optional controls must not prevent restoring the task itself.
+            return None
 
 
 def checkpoint(context, coordinator, *, displayed_artifacts=(), selected_id="", selected_view="Artifact", output_history=None,
@@ -60,6 +72,7 @@ def checkpoint(context, coordinator, *, displayed_artifacts=(), selected_id="", 
     with context._lock:
         observations = [o.model_copy(update={"image_path": ""}, deep=True) for o in context.observations]
         state = ContextCheckpoint(
+            capture_filter_version=context.capture_filter_version,
             goal=context.goal,
             project_hint=context.repo_root,
             observations=observations,
@@ -161,6 +174,7 @@ def load_session(path, *, max_bytes=MAX_CHECKPOINT_BYTES):
 def restore_context(document, *, authorized_project=""):
     saved = document.context
     context = ContextStore()  # Fresh session ID makes all old running jobs stale.
+    context.capture_filter_version = saved.capture_filter_version
     context.goal = redact(saved.goal)
     context.observations = [o.model_copy(deep=True) for o in saved.observations]
     context.files = {name: [f.model_copy(deep=True) for f in fragments] for name, fragments in saved.files.items()}

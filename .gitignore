@@ -51,6 +51,8 @@ venv/
 .mypy_cache/
 .DS_Store
 Thumbs.db
+*.swp
+*.swo
 .build/
 .swiftpm/
 DerivedData/

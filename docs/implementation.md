@@ -1,10 +1,120 @@
 # Implementation status
 
+## November 15, 2026: Terra draft alongside the preferred answer
+
+Say and Code & Answers again start two requests per category: GPT-6.1 Terra low/Fast supplies the immediate draft, while the configured preferred model remains GPT-6 Astra low/Fast by default. This is a model pairing, not a low/medium effort override. The configured preferred reasoning, processing and provider settings are preserved. The checkbox is enabled by default; turning it off uses one configured request per category.
+
+Both requests use the same immutable snapshot and independent fast/preferred conversations. The preferred stream replaces Terra at its first readable content; formatting-only prefixes and planning metadata do not trigger takeover. Held output stays held. Only the final selected answer enters normal history, with the existing failure and cancellation behavior. Preparation uses the same scoped providers. Diagnostics record the branch separately from the actual model and effort; legacy low/medium transport names alias these fixed scopes.
+
+## Earlier November 15, 2026: single-request Astra low/Fast assistance
+
+Say and Code & Answers default to one streamed GPT-6 Astra low/Fast request each. Their workers remain concurrent, with independent conversations and output histories. `category_provider` uses the existing single-request route; no low/medium handoff occurs. Work still reviews its plan and generates its deliverable in the same call. Streaming, held views, interrupted drafts, capture and background context processing retain their existing behavior.
+
+At this checkpoint parallel generation was disabled by default. The later Terra/preferred pairing above supersedes that default. Saved model choices remain configurable; changing the defaults does not silently replace other users' custom provider selections.
+
+## Earlier November 15, 2026: parallel low and medium reasoning
+
+Say and Code & Answers each start low and medium requests on the same snapshot. Low content streams first; medium replaces it at its first parsed answer content, before completion. `parallel_reasoning.py` selects the stream, preserves complete provisional low output, cancels the unused low request, and returns one final answer. Codex and HTTP contexts are isolated by fixed category/effort scopes so the calls are concurrent. Existing held views, per-category history and fail-forward behavior remain in the native app.
+
+This was initially enabled by default and is now opt-in. When enabled, the category's model and Fast choice apply to both requests; otherwise the configured individual effort is used. Capture, context building and visuals retain their existing paths.
+
+## November 14, 2026: one inline code-change answer
+
+Code-change answers now show the complete standard inline diff, with actual red removed lines, green additions and separate old/new numbers. The Changes/Current/Proposed tabs and change-jump buttons are removed. Older/Newer, Latest, wheel scrolling, MIDI paging and held versions remain the normal interaction. Copy clean returns the replacement source, Copy with comments adds teaching notes, and Export retains the canonical patch. Legacy saved view preferences cannot suppress deletions.
+
+Incomplete source streams immediately in the native code pane. Once the primary code block is complete, its source-backed diff is displayed without waiting for annotations or response bookkeeping. This avoids treating an unreceived tail as deleted. The native AppKit renderer remains in use; there is no embedded web view or additional rendering dependency. The November 13 proposed-view behavior below is superseded.
+
+## November 13, 2026: reading streamed revisions
+
+Source-backed drafts now render through the native code pane before annotations finish. A unique cited screen region can supply the comparison baseline directly, without waiting for the asynchronous workspace cache. Proposed code marks additions, edits and indentation separately; the full comparison and clean copy are preserved. Supporting explanation sections remain in the same normal output pane. Mouse-wheel scrolling and MIDI paging hold drafts and completed versions consistently, and code updates preserve a matching reading anchor where possible.
+
+Say requests shorter speaking notes. Automatic acknowledgments and correctly applied proposals should retain the current working answer; a new error or question still warrants help. Unused null transport fields no longer become visible drafts or premature completion markers. These changes add no reviewer, code runner or extra model call.
+
+Verification includes 359 unit tests, the native smoke suite, and dedicated native checks for current-source comparisons, streaming emphasis, clean copy, held history, source anchors, change navigation and transparency. Synthetic and live-model runs remain distinct; raw prompts, captures and responses stay private.
+
+## November 10, 2026: disconnected capture displays
+
+A persisted selection on a disconnected monitor could make macOS `screencapture` exit before OCR began. Capture now tries the saved rectangle unchanged, then retries once on the current primary display if the screenshot fails. It does not enumerate or preemptively reject display regions. Only a successful fallback sends a generation-checked UI event to update the saved selection; a newer manual choice is preserved. Valid negative coordinates and selections spanning connected displays remain supported.
+
+Screenshot-process failures name the capture component and preserve other assistance. Capture telemetry records the failing stage and exception type. Geometry and mocked screenshot tests cover display removal, the startup failure's saved coordinates, retained valid selections and readable process errors; they do not claim live capture permission verification.
+
+## November 9, 2026: non-blocking answer delivery
+
+A follow-up streaming check distinguished final-response recovery from incremental display. Some unfamiliar JSON layouts recovered only at completion. Say and Work now share a partial-JSON fallback that exposes the first deliverable while its string and enclosing object are still unfinished, including named outputs, artifact maps, arrays, fenced JSON and JSON-encoded strings. Tests check unfinished prefixes, not only completed responses.
+
+Practical failure testing added deterministic JSON mutations, real loopback HTTP/SSE faults across the five API adapters, and a native session with concurrent workers, interruptions, held history, MIDI navigation and context aging. Reproductions exposed invalid Unicode breaking history serialization, usable answers under unexpected fields being lost, malformed SSE events ending a response early, buffered draft tails disappearing on interruption, oversized first chunks producing no preview, and same-timestamp observations being ordered by random IDs. These paths now retain usable content and preserve arrival order. Session-record serialization errors stay outside the delivery path.
+
+Run the repeatable failure matrix with `.venv/bin/python -m evals.fault_injection --output /tmp/otsc-faults`. On macOS, run `.venv/bin/python tests/native_fault_session.py --output /tmp/otsc-native-faults --turns 1000 --simulated-minutes 120`. The native test advances context timestamps; it is not a two-hour wall-clock run. Both commands use synthetic inputs, with no external models, screen/audio capture, or playback. Use a new output directory to preserve prior results.
+
+Say and Work previews no longer wait for source-reference validation or a complete task plan. Delivery normalizes malformed metadata and recovers readable text/code from mismatched sections and damaged envelopes. Missing teaching annotations do not cause another model call. Rich code-rendering failures fall back to the received text, with diagnostics in Debug.
+
+Interrupted replies and working drafts remain visible and copyable. If a failed request produced nothing, the previous answer remains visible. New completed output replaces unheld interrupted drafts even when no preview was emitted. Held history and session/task boundaries remain intact. Private session storage records interrupted output; it remains separate from completed history. Raw response buffers are cleared for each request so recovery cannot present an older answer as new.
+
+Observed-file writes and diff baselines retain their source checks independently of answer presentation. Audio, screen-read and capture-filter failures allow Help now to proceed from existing context. These changes add no model calls or automatic retry loops. The older dated entries below describe the behavior at their original checkpoints; this delivery policy supersedes their blocking validation and annotation-repair behavior.
+
+## November 8, 2026: separate Say window
+
+`say_window.py` adds a movable, resizable 1024 × 600 native window containing only Say. It uses the existing category cursor and history. A visible companion category can keep following while another category is selected in the main window. Draft text and held draft state are shared between the views. The November 9 policy retains interrupted live drafts as well as explicitly held drafts.
+
+Latest/MIDI Enter resumes both the selected main category and Say. Ordinary browsing and Unpin remain category-specific. Position, dimensions and visibility are saved; checkpoints also retain Say scroll and interrupted draft text. Movement uses the existing throttled checkpoint writer rather than serializing full context on every resize event.
+
+The Say window always sets `NSWindowSharingNone`, independently of the main Sharing control. This legacy setting is not a universal capture exclusion on modern macOS; the README describes the ScreenCaptureKit limitation. Native checks verify the flag, selection, streaming, history, MIDI, long-text scrolling, closing/reopening and checkpoint restoration without live capture or inference.
+
+## October 27, 2026: task conversations and earlier working output
+
+The combined response now uses native text/code/image fields and places its primary output before summary bookkeeping. Arbitrary task-defined JSON and legacy response decoding remain supported. The plan stays in the same call as the answer; short plans and omission of unrequested demonstration programs reduce work before useful output.
+
+`request_context.py` maintains a stable reference prefix and bounded task conversations for Codex app-server, OpenAI Responses, current native Anthropic models and Claude through DeepInfra. Follow-ups transmit explicit current-state changes. Task/configuration/privacy changes, replaced sources, rejected proposals and history limits reset from the authoritative application snapshot. Perception and filter calls remain isolated. Other API adapters retain full snapshots with a stable reference prefix.
+
+`preparation.py` prepares the selected categories only after Start following, using their actual schema and configuration. It publishes nothing and yields to real requests. `provider_status.py` stops repeated authentication/balance failures and honors rate-limit cooldowns. Native Anthropic streaming reads text fields and preserves signed blocks only in transient replay context. Operational metadata separates first non-thinking token, cache usage, draft availability and completed delivery; no prompt or thinking content is logged.
+
+Live DeepInfra replay exposed a blocked-read cancellation problem in the synchronous HTTP transport: a superseded request could occupy its worker until the socket timeout. HTTP now uses asynchronous I/O within the existing worker and cancels the pending network operation directly. A blocked-stream test verifies that a real request interrupts preparation, closes its response and proceeds. There is no additional service or model call.
+
+API working-answer defaults allow 12,000 output tokens. Complete code received before response truncation remains an explicitly unfinished draft, with copy available and export disabled. Final validation and accepted-history requirements are unchanged. Codex retains its own output ceiling.
+
+A paired 24-event text-session replay with GPT-6.1 Terra low/Fast produced 22 substantive answers in each condition, suppressed an acknowledgment, discarded a superseded request and preserved held history. Median first non-thinking token changed from 2.65 to 1.46 seconds; first working preview from 6.29 to 4.62 seconds; completed response from 11.30 to 10.67 seconds. Preparation took 4.70 seconds before the first question and is separate from those timings. The slowest completed response increased from 25.09 to 28.49 seconds, so the median gain does not apply to every turn. All five CPU examples passed the same behavior probes in both runs; the GPU kernel was inspected but not executed.
+
+Verification also passed 302 unit tests, Ruff, the 28-case offline corpus and native synthetic UI checks. Separate Terra checks exercised verbal replies, visual planning, synthetic-image OCR, context updates and exact-span filtering. The paired replay measures the Work category after text input, not live capture, acoustic recognition or native display paint. It is one development session per condition with assistant review, not a randomized ablation or a field-quality estimate. Private run identity: `terra-implementation-2026-10-27`; raw context and responses remain outside the repository.
+
+## October 26, 2026: streamed working output
+
+Code & Answers now displays provisional working content while the model completes the response. Both combined and separate planning routes support it. The parser extracts only the selected output value; plan and summary bookkeeping remain in Debug. Code content is generated before its line annotations, so a complete draft can be copied while teaching notes are still arriving. Structural/source checks still precede permanent history publication; they are not execution or factual-correctness checks.
+
+Native checks cover incremental display, partial versus complete draft copy controls, held selections, pinning, history navigation, completed-code rendering, error recovery, and retaining received code when annotation completion fails. Capture, audio, MIDI assignments and the three public categories are unchanged. The text replay records plan availability, first work content, full content and final response separately, allowing latency changes to be assessed without treating a spinner or plan text as an answer.
+
+## October 24, 2026: three concurrent output categories
+
+Normal output is restricted to Say, Code & Answers, and Visuals. CategoryBrowser maps legacy named artifacts into those stable slots, retains category-local history/held cursors, and keeps plans and diagnostics in Debug. The existing code/diff renderer and image views are unchanged.
+
+CategoryCoordinator starts verbal, work, and visual-planning workers concurrently on one immutable snapshot. There is no quick/deep publication rank across these categories. Visual planning uses a dedicated Codex transport and the configured deep model, followed by the existing independent image renderer. An image result is resolved against its own visual publication even after newer speech/code arrives. Restored generation state comes only from model-safe context, so quarantined display history cannot leak into it.
+
+Verification uses synthetic event-barrier concurrency tests, retained-history/migration cases, and the native smoke workflow, including a reply arriving during image generation. These are integration/UI checks, not live model-quality, image-quality, or acoustic measurements.
+
+## October 19, 2026 review and simplification
+
+The combined answer contract now accepts plain text directly in text sections, retaining compatibility with previously JSON-encoded strings. JSON, code and image sections keep their typed validation. Shared planning/generation guidance is separated from the route-specific instructions, so a combined call no longer also receives a command to stop after planning. Optional malformed conversation/file entries use the existing delivery quarantine. Replaying four saved synthetic deep generations recovered four text sections previously discarded from two of them; all six sections in the other two remained available. No new generation was needed for that recovery.
+
+Help now records the finite set of audio-filter jobs pending when its ASR flush completes. New speech cannot prolong that request's wait or cancel it with an unrelated later filter error. The filter retains active work and explicit/manual/restored captures, but coalesces waiting continuous screenshots to the latest frame. Bounded Jev classification batches feed one Sol deletion pass per captured event rather than a separate Sol call per flagged batch. Exact-quote, metadata, source-mapping and image-exclusion checks remain in place.
+
+Context and answer workers check a small evidence key before constructing an immutable snapshot when idle. Autosave checks are throttled even when the signature is unchanged, preventing repeated history serialization at the 100 ms UI cadence. A synthetic roughly 500 KB context exercise reduced 100 paired idle checks from about 80 ms to under 1 ms; this measures local bookkeeping, not model latency. Settings now accepts the Jev key into its own macOS Keychain slot, with an exported `JEV_API_KEY` taking precedence over the saved key; keys stay out of settings JSON and model input.
+
+Validation: 258 unit tests, Ruff, the 28-case offline corpus and native synthetic UI checks passed. Three fresh Astra medium/Fast generations delivered explanation, novel JSON and annotated code without section rejection. A dense reading used two simulated Jev batches and one live Sol removal call, preserving the technical facts and timing constraints. Jev was simulated because no credential was available in this session; no screen or audio capture occurred. Raw before/after results, sources, replays and live checks are retained locally under Documents/OTSC Reviews/2026-10-19. No broad field-quality or end-to-end latency claim follows from these checks.
+
+## October 12, 2026 captured-context filtering
+
+`otsc/capture_filter.py` admits captured evidence through Jev (`jev-latest`, binary probability threshold 0.1) and, for flagged batches, GPT-5.6 Sol with no reasoning and Fast processing. Sol returns exact deletion quotes; the host checks IDs, exact matches and non-overlap. Retained text is never rewritten. The broad policy includes quoted and ambiguous restrictions on AI/external help. It does not filter explicit typed task settings.
+
+Separate screen and audio workers keep filtering off the capture and answer workers. Completed OCR immediately schedules the next capture while its text is checked. Audio keeps recent raw context separately by channel for continuation detection; only checked observations reach model context. Queues and the in-memory audit are bounded. Failed or cancelled filter jobs never release their raw input. New tasks and pause cancel stale jobs; manual audio flush also waits for its filter jobs. Jev can use its dedicated Keychain slot or `JEV_API_KEY` in the launch environment. No key is written to settings JSON or operational traces.
+
+Every textual OCR metadata field is checked. Original images are withheld from answer providers; modified code-region mappings are dropped instead of becoming invented source text. Enabling the filter or loading an older session quarantines captured sources, clears derived model memory, and rechecks those sources while leaving displayed history available. Explicit user constraints and selected local files retain their existing treatment.
+
+The app menu can explicitly export recent before/after decisions and surviving redacted capture images to Documents/OTSC Capture Reviews. Ordinary operational traces still record only metadata; raw captures remain temporary unless the user exports them. Unit coverage includes independent worker progress, cancellation, model/HTTP failures, exact-span validation, source mapping and original-image exclusion, saved-memory migration and audio-flush ordering. Live filtering comparisons use synthetic development inputs; they are not human-calibrated or a field refusal-rate estimate.
+
 ## October 12, 2026 latency changes
 
 Quick replies now make an answer-or-no-change decision independently of deep work. Each lane has one bounded job and its own evidence watermark; incoming evidence is coalesced while that lane is busy. A newer quick question can finish before an older deep job, and that older job cannot replace the newer reply. Manual Help now supersedes both jobs. Pinned views, source checks, code annotations, and per-type history remain in place.
 
-Codex uses persistent local stdio app-server connections, with new ephemeral threads for each request and streamed quick text. There is no listening network port, copied authentication token, or shared conversation history between tasks. Final validation still precedes history publication. Per-model `codex_transport: "exec"` retains the former transport for compatibility; it is not a silent fallback. The Settings checkbox for combined deep output is on by default. Turn it off to use the separate planner.
+At this October 12 checkpoint, Codex used persistent local stdio app-server connections with a new ephemeral thread for each request and streamed quick text. The October 27 change above retains bounded conversations within a task. There is no listening network port, copied authentication token, or shared conversation history between tasks. Final validation still precedes history publication. Per-model `codex_transport: "exec"` retains the former transport for compatibility; it is not a silent fallback. The Settings checkbox for combined deep output is on by default. Turn it off to use the separate planner.
 
 The combined deep call reviews the existing plan and generates named output values in one response. Arbitrary JSON schemas, code, image briefs and text are decoded and checked by the host. An invalid section is isolated without discarding valid siblings. Exact screenshot deduplication skips local OCR/VLM work only after the matching frame has an accepted reading. A one-pixel or region change still gets read. Identical frames refresh the existing observation's recency without advancing the evidence revision; failed/cancelled reads retry, and explicit capture bypasses the cache.
 
@@ -62,8 +172,8 @@ The overhaul is implemented as one Python/PyObjC/AppKit application. The pre-ove
 | Five-minute observations, partial filesystem, remembered artifacts/questions | `otsc/context.py` |
 | Full-resolution Astra low/Fast screen reading | `otsc/perception.py` |
 | Background source-linked memory and observed workspace updates | `otsc/context_builder.py` |
-| Per-type history, cursors, badges, and raw output log | `otsc/output_browser.py`, `otsc/output_history.py` |
-| Two bounded response workers and revision checks | `otsc/scheduler.py` |
+| Three categories, history, cursors, badges, raw output log | `otsc/output_categories.py`, `otsc/output_browser.py`, `otsc/output_history.py` |
+| Three independent output workers and revision checks | `otsc/parallel_assistance.py`, `otsc/scheduler.py` |
 | Streaming HTTP providers | `otsc/providers.py` |
 | Existing Codex CLI integration | `otsc/codex.py` |
 | Read-only project selection and host-calculated diffs | `otsc/workspace.py` |
@@ -76,7 +186,7 @@ The overhaul is implemented as one Python/PyObjC/AppKit application. The pre-ove
 | Operational metadata, recovery checks, source review export | `otsc/telemetry.py`, `otsc/operations.py`, `otsc/release.py` |
 | Synthetic task corpus, behavioral checks, provisional semantic review | `evals/` |
 
-Codex runs `exec` against an ephemeral, filtered source snapshot, with read-only sandboxing, no approvals, no user config/rules, and no web search. It reuses CLI authentication. Responses API, Gemini `streamGenerateContent`, Anthropic Messages with a forced structured tool response, and Groq/compatible Chat Completions share the application contract. HTTP failures are surfaced without automatic provider fallback. No extra engine process or app-server migration was introduced.
+Codex defaults to persistent local app-server transports with ephemeral, tool-free task conversations and the existing CLI authentication. The retained `exec` adapter runs against a fresh filtered source snapshot with read-only sandboxing and no web search. Responses API, Gemini `streamGenerateContent`, native Anthropic structured text (forced tools for legacy models), and Groq/compatible Chat Completions share the application contract. HTTP failures are surfaced without automatic provider fallback. The UI and orchestration remain in the Python/AppKit application.
 
 The retained exec adapter disables model-visible shell/executor, browser, image-read, app/connector, memory, and multi-agent capabilities, ignores user configuration/rules, and aborts unexpected tool activity. The default streaming adapter pins those boundaries and clears inherited integrations; see the October 12 update and boundary review. Inherited permission/session environment variables and environment API keys are removed from the child process. Optional app-level inspection tools read only the immutable supplied snapshot. The trusted CLI process retains its own authentication/runtime access; this is not complete OS isolation of a malicious CLI binary. See the [boundary review](threat-model.md).
 
@@ -148,3 +258,15 @@ No public release or package build is performed automatically; source export sta
 - [Apple ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos)
 - [Apple Core Audio process taps](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)
 - [OpenAI image generation and editing](https://developers.openai.com/api/docs/guides/image-generation)
+
+## Prepared practice sessions
+
+`practice.py` loads the bundled generic decks and owns the manual cursor/delivery state. `practice_window.py` supplies a resizable native Practice panel. `python ots.py --practice walkthrough` opens it paused; the other deck IDs are `rental`, `grid`, `tree`, and `rate`. The active practice state is an optional field of `SessionDocument`, separate from `ContextCheckpoint` and provider snapshots. Invalid optional practice controls do not prevent restoring a valid task.
+
+Next prepares a delivery without advancing the cursor, then uses Help now's finite audio-flush/filter boundary. Once that boundary settles, the controller inserts a typed `other_people` note and commits the cursor before requesting normal assistance. These conversational notes increment the evidence revision without resetting the task revision or erasing received drafts. The controller resumes Say/Work and cancels superseded jobs; fresh OCR is independent. Pause cancels a pending delivery without skipping a question. There is no automatic advancement, and automatic answers are suppressed before the first question is sent. Finish flushes speech, records the closing without requesting an answer, saves and pauses.
+
+M3 maps to Next only while practice is active. Other MIDI controls retain their meanings. Show question and an already-delivered clarification only change the panel, without inserting a duplicate turn. The question cursor, delivered cards and panel placement survive session recovery; capture and model calls do not start on restore.
+
+`PracticeLog` keeps a bounded in-memory fallback and appends control/timing/view metadata through `SessionArchive` when local session storage is enabled. Existing accepted observations and outputs use their normal archive. `practice_review.py` merges those records across restored session IDs and writes a standalone private HTML/JSON review. Request attribution uses immutable job snapshots rather than whichever question is current when a late result arrives. Human-readable progress and visible-pane presentation are separate events. Generated full responses, interrupted drafts and visible snapshots are separately labelled. Mark issue/transition snapshots render only app-owned panes; no extra desktop or audio capture is performed. Export runs off the UI thread and adds no model calls or delivery gates.
+
+Verification: `tests/test_practice.py` exercises cursor, isolation, storage and review behavior. `tests/native_practice.py OUTPUT_DIR` uses the real AppKit controls and coordinator with synthetic providers and speech, including cancellation during an active answer, failed transcription, paused restoration, native rendering and MIDI restoration. It is not a live acoustic or model-quality benchmark.

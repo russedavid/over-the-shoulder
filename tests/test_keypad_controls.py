@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from otsc.midi import MidiInput
-from otsc.output_browser import CONTEXT, EVENTS, FILES, REPLIES
+from otsc.output_browser import CONTEXT, FILES, REPLIES
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Native controller uses PyObjC")
@@ -19,10 +19,10 @@ class KeypadControllerTests(unittest.TestCase):
         self.midi = MidiInput(self.events, clock=lambda: self.now)
         self.ui = SimpleNamespace(
             **{name: Mock() for name in (
-                "helpNow_", "captureNow_", "newTask_", "toggleVisibility_", "olderOutput_", "newerOutput_",
+                "helpNow_", "captureNow_", "captureWindow_", "newTask_", "toggleVisibility_", "olderOutput_", "newerOutput_",
                 "latestOutput_", "toggleRunning_", "togglePin_", "copyClean_", "toggleClickThrough_",
                 "voice_question", "update_navigation_controls", "show_frozen_status", "set_debug",
-                "show_selected_output", "advance_page",
+                "show_selected_output", "advance_page", "hold_selected_work_preview", "hold_say_selection",
             )},
             window=Mock(), browser=Mock(), debug_mode=False, graph_scroll=Mock(), body_scroll=Mock(), image_scroll=Mock(), code_scroll=Mock(),
         )
@@ -33,6 +33,7 @@ class KeypadControllerTests(unittest.TestCase):
         )
         self.ui.window.minSize.return_value = SimpleNamespace(width=820, height=650)
         self.ui.page_output = lambda step: Controller.page_output(self.ui, step)
+        self.ui.hold_output_for_reading = lambda: Controller.hold_output_for_reading(self.ui)
         self.ui.output_scroll = lambda: Controller.output_scroll(self.ui)
         self.ui.image_scroll.isHidden.return_value = True
         self.ui.code_scroll.isHidden.return_value = True
@@ -48,7 +49,7 @@ class KeypadControllerTests(unittest.TestCase):
         for number, method in {
             36: "olderOutput_", 37: "newerOutput_", 38: "helpNow_", 39: "toggleRunning_", 40: "togglePin_",
             41: "newTask_", 43: "toggleVisibility_", 57: "copyClean_", 59: "captureNow_",
-            60: "latestOutput_", 63: "toggleClickThrough_",
+            60: "latestOutput_", 61: "captureWindow_", 63: "toggleClickThrough_",
         }.items():
             with self.subTest(note=number):
                 self.press(number)
@@ -74,11 +75,30 @@ class KeypadControllerTests(unittest.TestCase):
         self.assertEqual(self.ui.window.setFrame_display_.call_args.args[0][1], (820, 650))
 
     def test_m_keys_return_to_outputs_or_explicitly_enter_debug_views(self):
-        for note, key, debug in ((42, "artifact:code", False), (47, REPLIES, False), (52, CONTEXT, True), (56, FILES, True), (61, EVENTS, True)):
+        for note, key, debug in ((42, "artifact:code", False), (47, REPLIES, False), (52, CONTEXT, True), (56, FILES, True)):
             self.press(note)
             self.ui.set_debug.assert_called_with(debug)
             self.ui.browser.select_type.assert_called_with(key)
             self.ui.show_selected_output.assert_called()
+
+    def test_visible_capture_frame_receives_geometry_controls_and_hidden_frame_does_not(self):
+        target = Mock()
+        target.isVisible.return_value = True
+        target.frame.return_value = self.ui.window.frame.return_value
+        target.minSize.return_value = SimpleNamespace(width=180, height=142)
+        self.ui.capture_selector = SimpleNamespace(window=target, changed=Mock())
+        for note in (49, 53, 54, 55, 51, 46, 58):
+            self.press(note)
+        self.assertEqual(target.setFrameOrigin_.call_count, 4)
+        self.assertEqual(target.setFrame_display_.call_count, 2)
+        target.center.assert_called_once_with()
+        self.assertEqual(self.ui.capture_selector.changed.call_count, 7)
+        self.ui.window.setFrameOrigin_.assert_not_called()
+        self.ui.window.setFrame_display_.assert_not_called()
+        self.ui.window.center.assert_not_called()
+        target.isVisible.return_value = False
+        self.press(49)
+        self.ui.window.setFrameOrigin_.assert_called_once_with((100, 250))
 
     def test_slash_and_star_cycle_types_separately_from_version_history(self):
         self.press(44)
@@ -87,18 +107,19 @@ class KeypadControllerTests(unittest.TestCase):
         self.ui.browser.cycle_type.assert_called_with(1, debug=False)
         self.ui.show_selected_output.assert_called()
 
-    def test_page_keys_freeze_and_scroll_the_active_pane_without_switching_artifacts(self):
-        for graph_visible in (False, True):
-            with self.subTest(graph_visible=graph_visible):
-                self.ui.graph_scroll.isHidden.return_value = not graph_visible
-                scroll = self.ui.graph_scroll if graph_visible else self.ui.body_scroll
+    def test_page_keys_scroll_half_the_active_pane_and_hold_the_answer(self):
+        for pane in ("body", "code", "graph", "image"):
+            with self.subTest(pane=pane):
+                for name in ("code", "graph", "image"):
+                    getattr(self.ui, name + "_scroll").isHidden.return_value = name != pane
+                scroll = getattr(self.ui, pane + "_scroll")
                 clip = scroll.contentView.return_value
                 clip.bounds.return_value = SimpleNamespace(origin=SimpleNamespace(x=0, y=100), size=SimpleNamespace(height=200))
                 scroll.documentView.return_value.bounds.return_value = SimpleNamespace(size=SimpleNamespace(height=650))
                 self.press(48)
                 clip.scrollToPoint_.assert_called_with((0, 0))
                 self.press(50)
-                clip.scrollToPoint_.assert_called_with((0, 276))
+                clip.scrollToPoint_.assert_called_with((0, 200))
                 clip.bounds.return_value.origin.y = 450
                 self.press(50)
                 clip.scrollToPoint_.assert_called_with((0, 450))

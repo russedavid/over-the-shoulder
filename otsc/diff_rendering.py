@@ -14,6 +14,7 @@ class CodeRow:
     old_line: int | None = None
     new_line: int | None = None
     marker: str = ""
+    emphasis: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass

@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, model_validator
 from otsc.privacy import app_directory, private_write
 
 ProviderName = Literal["disabled", "codex", "openai", "gemini", "anthropic", "groq", "compatible"]
+DEFAULT_HOURLY_REQUESTS = 12_000
 BASE_URLS = {
     "openai": "https://api.openai.com/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
@@ -36,6 +37,8 @@ class ModelChoice(BaseModel):
     reasoning: str = ""
     fast_mode: bool = False
     codex_transport: Literal["app-server", "exec"] = "app-server"
+    reuse_context: bool = True
+    prepare_context: bool = True
 
     @model_validator(mode="after")
     def validate_endpoint(self):
@@ -60,18 +63,27 @@ class ModelChoice(BaseModel):
         return role + ":" + self.provider + ":" + hashlib.sha256(self.endpoint().encode()).hexdigest()[:12]
 
 
+# A credential slot only; Jev uses its own typed-decision HTTP endpoint.
+CAPTURE_FILTER_CREDENTIAL = ModelChoice(provider="compatible", model="jev-latest", base_url="https://api.typesafe.ai/v1")
+
+
 class Settings(BaseModel):
-    model_defaults_version: int = Field(default=3, ge=1)
+    model_defaults_version: int = Field(default=4, ge=1)
     combined_deep: bool = True
+    parallel_reasoning: bool = True
+    capture_filter_enabled: bool = True
+    capture_filter_model: ModelChoice = Field(default_factory=lambda: ModelChoice(
+        provider="codex", model="gpt-5.6-sol", reasoning="none", fast_mode=True, max_tokens=6000,
+    ))
     configured: bool = False
     quick: ModelChoice = Field(
         default_factory=lambda: ModelChoice(
-            provider="codex", model="gpt-6-luna", reasoning="none", fast_mode=True, max_tokens=1800
+            provider="codex", model="gpt-6-astra", reasoning="low", fast_mode=True, max_tokens=1800
         )
     )
     deep: ModelChoice = Field(
         default_factory=lambda: ModelChoice(
-            provider="codex", model="gpt-6-astra", reasoning="medium", fast_mode=True, send_images=True, max_tokens=10000
+            provider="codex", model="gpt-6-astra", reasoning="low", fast_mode=True, send_images=True, max_tokens=12000
         )
     )
     ocr: ModelChoice = Field(
@@ -86,7 +98,7 @@ class Settings(BaseModel):
         )
     )
     planner: ModelChoice = Field(default_factory=lambda: ModelChoice(
-        provider="codex", model="gpt-6-astra", reasoning="medium", fast_mode=True, max_tokens=10000,
+        provider="codex", model="gpt-6-astra", reasoning="medium", fast_mode=True, max_tokens=12000,
     ))
     image: ModelChoice = Field(default_factory=lambda: ModelChoice(provider="openai", model="gpt-image-2.5-sunburst"))
     transcription: Literal["disabled", "local", "groq", "openai"] = "disabled"
@@ -103,12 +115,15 @@ class Settings(BaseModel):
     audio_chunk_seconds: int = Field(default=5, ge=2, le=20)
     audio_endpointing: bool = True
     unchanged_screen_poll_seconds: float = Field(default=.5, ge=.2, le=10)
-    hourly_requests: int = Field(default=120, ge=1, le=1000)
+    hourly_requests: int = Field(default=DEFAULT_HOURLY_REQUESTS, ge=1)
     screen_region: tuple[int, int, int, int] | None = None
     window_bounds: tuple[int, int, int, int] = (120, 100, 1050, 800)
+    say_window_bounds: tuple[int, int, int, int] = (180, 140, 1024, 600)
+    say_window_visible: bool = True
     goal: str = ""
     project_folder: str = ""
     local_session_memory: bool = True
+    recover_stalls: bool = False
     operational_metadata: bool = True
     inspection_enabled: bool = False
 
@@ -143,6 +158,12 @@ def load_settings(directory: Path | None = None) -> Settings:
             }
         if data.get("model_defaults_version") == 2:
             data["model_defaults_version"] = 3
+        if data.get("model_defaults_version") == 3:
+            # Upgrade the former factory limit, including an older app's stale
+            # save. Custom limits and choices made after this migration survive.
+            if data.get("hourly_requests") == 120:
+                data["hourly_requests"] = DEFAULT_HOURLY_REQUESTS
+            data["model_defaults_version"] = 4
     return Settings.model_validate(data)
 
 
@@ -153,7 +174,12 @@ def save_settings(settings: Settings, directory: Path | None = None):
 class Credentials:
     service = "OverTheShoulderCoder"
 
-    def get(self, choice: ModelChoice, role: str) -> str:
+    def get(self, choice: ModelChoice, role: str, *, env_key=None) -> str:
+        # An explicitly named environment credential overrides a saved key.
+        if env_key:
+            value = os.getenv(env_key, "").strip()
+            if value:
+                return value
         try:
             import Security
 
@@ -169,7 +195,7 @@ class Credentials:
                 return bytes(data).decode()
         except ImportError:
             pass
-        value = os.getenv(KEY_ENV.get(choice.provider, "OTSC_NO_KEY"), "")
+        value = os.getenv(env_key or KEY_ENV.get(choice.provider, "OTSC_NO_KEY"), "")
         if choice.provider == "gemini" and not value:
             value = os.getenv("GOOGLE_API_KEY", "")
         return value

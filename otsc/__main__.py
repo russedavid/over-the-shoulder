@@ -9,6 +9,11 @@ def main():
     parser.add_argument("--demo", action="store_true", help="Synthetic replay; no capture, API keys, or model calls")
     parser.add_argument("--design-demo", action="store_true", help="Start the synthetic system-design example")
     parser.add_argument("--smoke-test", metavar="OUTPUT_DIR", help="Exercise native views with synthetic data and exit")
+    parser.add_argument("--practice", nargs="?", const="flights", choices=["flights", "rental", "grid", "tree", "rate"],
+                        help="Open a prepared coding practice, paused; default: flights")
+    parser.add_argument("--recovery-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--recovery-directory", help=argparse.SUPPRESS)
+    parser.add_argument("--recover-session", action="store_true", help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command")
     evaluate = commands.add_parser("eval", help="Run task-specific evaluations; live inference is explicit")
     evaluation_mode = evaluate.add_mutually_exclusive_group()
@@ -86,6 +91,17 @@ def main():
         return
     if sys.platform != "darwin":
         parser.error("The desktop app requires macOS. Core tests can run on other platforms.")
+    if not (args.demo or args.design_demo or args.smoke_test) and args.recovery_fd is None:
+        from otsc.settings import load_settings
+
+        try:
+            recovery_enabled = load_settings().recover_stalls
+        except (OSError, ValueError):
+            recovery_enabled = False  # The existing settings UI reports the load error.
+        if recovery_enabled:
+            from otsc.recovery import supervise
+
+            raise SystemExit(supervise(sys.argv[1:]))
     from otsc.app import run
 
     run(args)

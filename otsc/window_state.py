@@ -20,6 +20,10 @@ class WindowPlacement(Record):
 
 class ViewCheckpoint(Record):
     window: WindowPlacement | None = None
+    say_window: WindowPlacement | None = None
+    say_window_visible: bool = True
+    say_scroll: tuple[FiniteFloat, FiniteFloat] = (0, 0)
+    say_draft_text: str = Field(default="", max_length=300_000)
     scroll: dict[str, tuple[FiniteFloat, FiniteFloat]] = Field(default_factory=dict, max_length=4)
     comments: bool = True
     diff_segment: int = Field(default=0, ge=0, le=2)

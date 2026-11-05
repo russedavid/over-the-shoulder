@@ -23,6 +23,22 @@ def safe_relative_path(path: str) -> bool:
 class Record(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_text(cls, value):
+        return normalize_unicode(value)
+
+
+def normalize_unicode(value):
+    """Repair invalid Unicode without changing valid source text or emoji."""
+    if isinstance(value, str):
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace") if re.search(r"[\ud800-\udfff]", value) else value
+    if isinstance(value, dict):
+        return {normalize_unicode(key): normalize_unicode(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [normalize_unicode(item) for item in value]
+    return value
+
 
 class VisualFact(Record):
     description: str
@@ -101,6 +117,7 @@ class Observation(Record):
     speaker: Literal["primary_user", "other_people", "uncertain", "not_applicable"]
     at: float
     confidence: Literal["direct", "transcribed", "uncertain"] = "direct"
+    capture_filter_version: str = ""
     image_path: str = ""
     reading: ScreenReading | None = None
 
@@ -174,13 +191,8 @@ class Artifact(ArtifactContent):
             raise ValueError("Duplicate line explanations")
         if self.kind == "code":
             lines = self.content.splitlines()
-            required = {i for i, line in enumerate(lines, 1) if line.strip()}
-            if not required <= set(annotation_lines):
-                raise ValueError("Every nonblank code line needs its own teaching explanation")
             if any(line > len(lines) for line in annotation_lines):
                 raise ValueError("Line explanations exceed the actual code and may be misaligned")
-        if self.kind == "patch" and not patch_added_lines(self.content, include_blank=False) <= set(annotation_lines):
-            raise ValueError("Every added code line needs an explanation indexed by its new-file line")
         if self.diff_context:
             from otsc.diff_rendering import unified_patch
 
@@ -207,7 +219,7 @@ class Artifact(ArtifactContent):
                 data = json.loads(self.content)
                 state = {"pending": "Generating image…", "ready": "Generated image", "failed": "Image generation failed"}.get(data.get("status"), "Image")
                 return "\n\n".join(str(value) for value in (state, data.get("caption"), data.get("error"), data.get("prompt")) if value)
-            except (ValueError, AttributeError):
+            except (ValueError, TypeError, AttributeError):
                 return self.content
         if self.kind == "code":
             from otsc.code_rendering import commented_code

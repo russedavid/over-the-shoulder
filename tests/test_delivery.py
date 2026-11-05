@@ -103,8 +103,13 @@ class DeliveryTests(unittest.TestCase):
                 result = prepare_response(raw, snapshot, "deep", Cancellation(), lambda text: None)
                 self.assertTrue(result.summary.startswith(base["summary"]))
                 for retained in fields:
-                    self.assertEqual(result.model_dump()[retained], base[retained])
-                self.assertEqual(len(result._delivery_notes), 1)
+                    for expected in base[retained]:
+                        self.assertIn(expected, result.model_dump()[retained])
+                if isinstance(item, str) and field != "observed_files":
+                    delivered = [r.text for r in result.conversation] + [a.content for a in result.artifacts]
+                    self.assertIn(item, delivered)
+                else:
+                    self.assertTrue(result._delivery_notes)
                 self.assertEqual(raw, original)
                 self.assertEqual(context.snapshot(), snapshot)
 
@@ -128,7 +133,7 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual(raw, original)
                 self.assertEqual(context.snapshot(), snapshot)
 
-    def test_rejected_sources_do_not_reserve_a_valid_artifacts_identity(self):
+    def test_source_adjustments_preserve_content_and_unique_artifact_identities(self):
         context, source = scene()
         raw = answer(source)
         good = deepcopy(raw["artifacts"][0])
@@ -138,9 +143,10 @@ class DeliveryTests(unittest.TestCase):
             {**good, "id": "another-valid-artifact"},
         ]
         result = prepare_response(raw, context.snapshot(), "deep", Cancellation(), lambda text: None)
-        self.assertEqual([a.id for a in result.artifacts], [good["id"], "another-valid-artifact"])
-        self.assertEqual(result.artifacts[0].content, good["content"])
-        self.assertEqual([n["reason"] for n in result._delivery_notes], ["artifact_rejected"])
+        self.assertEqual(len(result.artifacts), 3)
+        self.assertEqual(len({a.id for a in result.artifacts}), 3)
+        self.assertTrue(all(a.content == good["content"] for a in result.artifacts))
+        self.assertIn("artifact_references_adjusted", [n["reason"] for n in result._delivery_notes])
 
     def test_quick_summary_survives_malformed_optional_replies(self):
         context, _ = scene()
@@ -149,11 +155,11 @@ class DeliveryTests(unittest.TestCase):
                 raw = {"task": "Explain", "summary": "Useful help", "conversation": [item], "open_questions": []}
                 result = prepare_response(raw, context.snapshot(), "quick", Cancellation(), lambda text: None)
                 self.assertEqual(result.summary, raw["summary"])
-                self.assertEqual(result.conversation, [])
+                self.assertEqual([r.text for r in result.conversation], [item] if isinstance(item, str) else [])
                 self.assertEqual(result.artifacts, [])
-                self.assertEqual(result._delivery_notes[0]["reason"], "conversation_citation_rejected")
+                self.assertTrue(result._delivery_notes)
 
-    def test_invalid_primary_envelopes_and_quick_limits_still_fail(self):
+    def test_invalid_metadata_does_not_block_remaining_content(self):
         context, source = scene()
         for lane in ("quick", "deep"):
             base = answer(source)
@@ -177,8 +183,14 @@ class DeliveryTests(unittest.TestCase):
             else:
                 malformed += [{**base, field: None} for field in ("artifacts", "observed_files")]
             for raw in malformed:
-                with self.subTest(lane=lane, raw=raw), self.assertRaises(ValueError):
-                    prepare_response(raw, context.snapshot(), lane, Cancellation(), lambda text: None)
+                with self.subTest(lane=lane, raw=raw):
+                    result = prepare_response(raw, context.snapshot(), lane, Cancellation(), lambda text: None)
+                    if isinstance(raw, dict) and raw.get("summary"):
+                        self.assertEqual(result.summary, raw["summary"])
+                    if isinstance(raw, dict) and raw.get("artifacts"):
+                        self.assertEqual(result.artifacts[0].content, raw["artifacts"][0]["content"])
+                    if raw is None or raw == []:
+                        self.assertFalse(result.conversation or result.artifacts or result.summary)
 
     def test_repair_budget_preserves_unrelated_code_without_extra_calls(self):
         context, source = scene()
@@ -194,9 +206,9 @@ class DeliveryTests(unittest.TestCase):
                     raw, context.snapshot(), "deep", Cancellation(), lambda text: None, provider=provider
                 )
                 self.assertEqual(provider.calls, 0)
-                self.assertEqual([a.model_dump() for a in result.artifacts], [good])
-                self.assertIn("withheld", result.summary)
-                self.assertEqual(len(result._delivery_notes), count)
+                self.assertEqual([a.content for a in result.artifacts], [good["content"]] + [content] * count)
+                self.assertEqual(result.summary, raw["summary"])
+                self.assertEqual(sum(n["reason"] == "annotations_incomplete" for n in result._delivery_notes), count)
 
     def test_quick_summary_survives_a_bad_optional_conversation_citation(self):
         context, source = scene()
@@ -210,9 +222,10 @@ class DeliveryTests(unittest.TestCase):
         }
         result = prepare_response(raw, context.snapshot(), "quick", Cancellation(), lambda text: None)
         self.assertEqual(result.summary, raw["summary"])
-        self.assertEqual(result.conversation, [])
+        self.assertEqual(result.conversation[0].text, "A reply")
+        self.assertEqual(result.conversation[0].source_id, source)
         self.assertEqual(result.artifacts, [])
-        self.assertEqual(result._delivery_notes[0]["reason"], "conversation_citation_rejected")
+        self.assertEqual(result._delivery_notes[0]["reason"], "reply_reference_adjusted")
 
     def test_bad_cache_updates_do_not_block_the_answer_or_become_observed_state(self):
         context, source = scene()
@@ -235,39 +248,41 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(context.files, {})
         self.assertIn("file_observation_quarantined", [n["reason"] for n in result._delivery_notes])
 
-    def test_verified_file_authority_and_unknown_citations_still_fail_closed_per_artifact(self):
+    def test_unverified_proposals_stay_visible_without_becoming_verified_files(self):
         context, source = scene()
         raw = answer(source)
         missing = {**raw["artifacts"][0], "id": "missing", "basis": "verified_file", "path": "unseen.py"}
         uncited = {**raw["artifacts"][0], "id": "uncited", "source_ids": ["not-in-the-snapshot"]}
         raw["artifacts"] += [missing, uncited]
         result = prepare_response(raw, context.snapshot(), "deep", Cancellation(), lambda text: None)
-        self.assertEqual([a.id for a in result.artifacts], ["code"])
-        self.assertIn("withheld", result.summary)
+        self.assertEqual([a.id for a in result.artifacts], ["code", "missing", "uncited"])
+        self.assertTrue(all(a.basis == "example" for a in result.artifacts))
+        self.assertEqual(result.summary, raw["summary"])
+        self.assertEqual(result.observed_files, [])
         result.validate_sources(context.snapshot().observations, {})
 
-    def test_blank_lines_need_no_filler_but_structural_lines_still_need_explanations(self):
+    def test_missing_explanations_do_not_discard_structural_code(self):
         _, source = scene()
         item = answer(source)["artifacts"][0]
         artifact = Artifact.model_validate(item)
         self.assertEqual(artifact.clean_text(), item["content"])
         self.assertIn("Return two.", artifact.annotated_text())
-        with self.assertRaises(ValueError):
-            Artifact.model_validate({**item, "content": "if (ready) {\n\n}\n", "annotations": [item["annotations"][0]]})
+        partial = Artifact.model_validate({**item, "content": "if (ready) {\n\n}\n", "annotations": [item["annotations"][0]]})
+        self.assertEqual(partial.clean_text(), "if (ready) {\n\n}\n")
 
-    def test_misaligned_annotations_are_repaired_without_rewriting_code_or_sources(self):
+    def test_misaligned_annotations_are_omitted_without_another_model_call(self):
         context, source = scene()
         raw = answer(source, annotations=[{"line": 4, "explanation": "An extra, misplaced explanation."}])
         provider = RepairProvider()
         result = prepare_response(raw, context.snapshot(), "deep", Cancellation(), lambda text: None, provider=provider)
-        self.assertEqual(provider.calls, 1)
+        self.assertEqual(provider.calls, 0)
         self.assertEqual(provider.last_raw_text, "original model output")
         self.assertEqual(result.artifacts[0].content, raw["artifacts"][0]["content"])
         self.assertEqual(result.artifacts[0].source_ids, [source])
-        self.assertEqual([a.line for a in result.artifacts[0].annotations], [1, 3])
+        self.assertEqual(result.artifacts[0].annotations, [])
         self.assertEqual(result.summary, raw["summary"])
 
-    def test_failed_or_slow_repair_preserves_the_answer_without_publishing_unannotated_code(self):
+    def test_unannotated_code_never_waits_for_a_slow_repair_provider(self):
         for mode in ("invalid", "timeout"):
             with self.subTest(mode=mode):
                 context, source = scene()
@@ -283,10 +298,9 @@ class DeliveryTests(unittest.TestCase):
                     repair_seconds=0.02,
                 )
                 self.assertLess(time.monotonic() - start, 0.5)
-                self.assertEqual(provider.calls, 1)
-                self.assertEqual(result.artifacts, [])
-                self.assertTrue(result.summary.startswith("A useful answer."))
-                self.assertIn("withheld", result.summary)
+                self.assertEqual(provider.calls, 0)
+                self.assertEqual(result.artifacts[0].content, answer(source)["artifacts"][0]["content"])
+                self.assertEqual(result.summary, "A useful answer.")
 
     def test_task_cancellation_does_not_become_a_partial_response(self):
         context, source = scene()
@@ -326,7 +340,7 @@ class DeliveryTests(unittest.TestCase):
         raw["artifacts"][0]["path"] = "an/unseen/helper.py"
         result = prepare_response(raw, context.snapshot(), "deep", Cancellation(), lambda text: None)
         self.assertEqual(result.artifacts[0].path, "")
-        self.assertEqual(result.artifacts[0].basis, "observed_fragment")
+        self.assertEqual(result.artifacts[0].basis, "example")
         self.assertEqual([a.kind for a in result.artifacts], ["code"])
 
     def test_a_duplicate_model_patch_does_not_erase_the_host_calculated_diff(self):

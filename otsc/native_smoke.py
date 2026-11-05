@@ -16,21 +16,22 @@ from PIL import Image, ImageDraw
 from otsc.images import ImageJob, image_key, store_png
 from otsc.midi import MidiInput
 from otsc.models import Artifact, Assistance, ConversationResponse
-from otsc.output_browser import CONTEXT, EVENTS, FILES, GUIDANCE, REPLIES, artifact_key
+from otsc.output_browser import CONTEXT, FILES, GUIDANCE, REPLIES, artifact_key
+from otsc.output_categories import SAY, VISUAL, WORK
 from otsc.preferences import Preferences
 from otsc.privacy import private_directory, private_write
 from otsc.scheduler import Cancellation, Job
 from otsc.sessions import load_session, save_session
 
 
-def publish(controller, response):
+def publish(controller, response, lane="deep"):
     snapshot = controller.context.snapshot()
     identity = uuid4().hex
     controller.coordinator.request_id = identity
     controller.coordinator.published_lane = -1
-    controller.coordinator.active_lanes = {"deep"}
-    job = Job(identity, snapshot, "deep", Cancellation())
-    controller.coordinator.lane_jobs["deep"] = job
+    controller.coordinator.active_lanes = {lane}
+    job = Job(identity, snapshot, lane, Cancellation())
+    controller.coordinator.lane_jobs[lane] = job
     controller.handle_event({"type": "result", "job": job, "response": response, "elapsed": 0})
 
 
@@ -48,9 +49,13 @@ def smoke_tick(c):
             check_code(c, directory, response)
             check_capture_frame(c, directory)
             check_quick_stream(c, directory)
+            check_say_window(c, directory)
+            check_work_stream(c, directory)
             c.smoke_step = 1
             c.load_demo(True)
-        elif c.smoke_step == 1 and response.artifacts[0].kind == "diagram":
+        elif c.smoke_step == 1 and any(a.kind == "diagram" for a in response.artifacts):
+            c.browser.select_type(VISUAL, follow=True)
+            c.show_selected_output()
             assert not c.graph_scroll.isHidden()
             c.save_view_image(directory / "legacy-diagram.png")
             c.set_click_through(True)
@@ -60,20 +65,35 @@ def smoke_tick(c):
             c.preferences = Preferences.alloc().initWithController_(c)
             c.preferences.window.orderOut_(None)
             assert {"planner", "image", "quick", "deep"} <= c.preferences.fields.keys()
+            filter_control = c.preferences.fields["capture_filter_enabled"]
+            assert filter_control.state() == 1
+            assert isinstance(c.preferences.fields["capture_filter_key"], A.NSSecureTextField)
+            assert not c.preferences.fields["deep"]["images"].isEnabled()
+            filter_control.setState_(0)
+            c.preferences.filterChanged_(filter_control)
+            assert c.preferences.fields["deep"]["images"].isEnabled()
+            filter_control.setState_(1)
+            c.preferences.filterChanged_(filter_control)
+            settings_view = c.preferences.window.contentView().documentView()
+            bitmap = settings_view.bitmapImageRepForCachingDisplayInRect_(settings_view.bounds())
+            settings_view.cacheDisplayInRect_toBitmapImageRep_(settings_view.bounds(), bitmap)
+            private_write(directory / "settings.png", bytes(bitmap.representationUsingType_properties_(A.NSBitmapImageFileTypePNG, {})))
             private_write(directory / "result.json", json.dumps({
                 "passed": True, "live_capture": False, "live_api_calls": False,
                 "checks": [
                     "actionable outputs only by default; task/context/plan metadata hidden",
                     "persistent type list, selected highlight, and rendered red numeric badges",
-                    "each type retains its own history cursor and newer-version count",
-                    "knob Older/Newer stays in the selected type; Latest resumes only that type",
+                    "exactly three normal categories: Say, Code & Answers, Visuals; each retains history and unread counts",
+                    "knob Older/Newer stays in the selected type; Latest resumes that type and Say",
+                    "Say window sharing flag stays off; it mirrors held history and streams while Work is selected",
+                    "Say window move/resize, long-text scrolling, visibility and checkpoint restoration",
                     "unchanged carried artifacts do not add versions or badges",
                     "Debug reveals plan/context/files/events; M1/M2 return to actionable output",
                     "MIDI 8456 movement, +/- resize, slash/star type selection and 7/9 paging",
                     "clean code and teaching annotations remain separate",
                     "ordinary language comments, syntax coloring, and separate source line gutter",
-                    "colored diff rows with old/new numbers and Current/Proposed views",
-                    "copyable patch and commented proposal preserve original code semantics",
+                    "single inline diff with complete removed/added source and old/new numbers; no diff navigation",
+                    "clean replacement and commented copy preserve source semantics; canonical patch retained",
                     "text selection and scroll survive resize",
                     "click-through keeps pane backgrounds <=5% and text/badges opaque",
                     "Dock recovery restores interaction and normal backgrounds",
@@ -83,13 +103,17 @@ def smoke_tick(c):
                     "session saves/restores per-type positions and badges with capture paused",
                     "restoring old viewing positions does not roll back live model context",
                     "legacy diagram rendering and provider settings remain available",
+                    "capture filter defaults on; screenshot sending is disabled while it is enabled",
                     "UI navigation, Debug and resize make no inference or capture calls",
                     "transparent capture frame moves/resizes on every connected display without inference",
                     "frame close preserves region, reopening restores it, primary-display reset clears it",
                     "capture frame excluded from screenshots; border outside the clear captured interior",
                     "toolbar wraps at the minimum window width without hiding capture controls",
                     "quick streaming updates existing guidance/replies without adding history or changing frozen output",
-                    "stream errors restore the prior validated guidance",
+                    "stream errors retain received text; later completed answers replace unheld drafts",
+                    "working code streams before completion without adding history; partial drafts cannot be exported",
+                    "selection and pin hold drafts unchanged; Older/Newer/Latest preserve completed history and resume live output",
+                    "partial and completed drafts are copyable; missing annotations do not block delivered code",
                 ],
             }, indent=2))
             c.quit_(None)
@@ -106,38 +130,218 @@ def smoke_tick(c):
 
 def check_quick_stream(c, directory):
     observation = c.context.snapshot().observations[0]
-    response = Assistance(task="Synthetic stream check", summary="Previous validated guidance.",
-                          conversation=[ConversationResponse(source_id=observation.id, action="answer", text="Previous reply.", artifact_effect="")],
-                          artifacts=[], observed_files=[], open_questions=[])
+    response = Assistance(task="Synthetic stream check", summary="", conversation=[ConversationResponse(
+        source_id=observation.id, action="answer", text="Previous reply.", artifact_effect="")],
+        artifacts=[], observed_files=[], open_questions=[])
     entry = c.output_history.append(response, session_id=c.context.session_id, goal=c.context.goal, lane="quick", sources=[observation])
     c.browser.ingest(entry)
-    c.browser.select_type(GUIDANCE, follow=True)
+    c.browser.select_type(SAY, follow=True)
     c.render_response()
     before = len(c.output_history.entries)
+    work_before = len(c.browser.state.types[WORK].versions)
     job = Job("synthetic-stream", c.context.snapshot(), "quick", Cancellation())
     c.coordinator.lane_jobs["quick"] = job
     c.coordinator.active_lanes = {"quick"}
-    c.coordinator.deep_published_evidence = None
     c.coordinator.last_requested_task_revision = c.context.task_revision
-    event = {"type": "progress", "request_id": job.request_id, "lane": "quick", "job": job, "message": "Draft: A useful partial answer"}
+    event = {"type": "progress", "request_id": job.request_id, "lane": "quick", "job": job, "message": "Reply draft: A direct reply"}
     c.handle_event(event)
-    assert str(c.body.string()) == "A useful partial answer"
-    assert len(c.output_history.entries) == before
-    c.browser.select_type(REPLIES, follow=True)
-    c.render_response()
-    c.handle_event({**event, "message": "Reply draft: A direct reply"})
     assert str(c.body.string()) == "A direct reply"
-    c.browser.select_type(GUIDANCE, follow=True)
+    assert len(c.output_history.entries) == before
     c.render_response()
+    assert str(c.body.string()) == "A direct reply"
     c.browser.freeze()
-    c.handle_event({**event, "message": "Draft: Must remain hidden"})
-    assert str(c.body.string()) == "Previous validated guidance."
+    c.render_response()
+    c.handle_event({**event, "message": "Reply draft: Must remain hidden"})
+    assert str(c.body.string()) == "Previous reply."
     c.browser.resume()
     c.handle_event(event)
     c.handle_event({"type": "error", "job": job, "message": "Synthetic stream failure"})
-    assert str(c.body.string()) == "Previous validated guidance."
+    assert str(c.body.string()) == "A direct reply"
+    assert "Interrupted" in str(c.output_title.stringValue())
+    assert c.copy_text() == "A direct reply"
     assert len(c.output_history.entries) == before
+    assert len(c.browser.state.types[WORK].versions) == work_before
     c.save_view_image(directory / "stream-recovery.png")
+    c.notice_text = ""
+
+
+def check_say_window(c, directory):
+    from otsc.window_state import capture_placement
+
+    source = c.context.snapshot().observations[0]
+
+    def reply(text):
+        return Assistance(task="Say window fixture", summary="", artifacts=[], observed_files=[], open_questions=[],
+                          conversation=[ConversationResponse(source_id=source.id, action="answer", text=text, artifact_effect="")])
+
+    companion = c.say_window
+    assert tuple(companion.root.bounds().size) == (1024, 600)
+    assert companion.window.sharingType() == A.NSWindowSharingNone
+    c.toggleSharing_(None)
+    assert companion.window.sharingType() == A.NSWindowSharingNone
+    c.toggleSharing_(None)
+    c.browser.resume_type(SAY)
+    c.browser.select_type(WORK)
+    work_cursor = c.browser.current.cursor
+    for text in ("First Say window response.", "Second Say window response."):
+        publish(c, reply(text), "quick")
+    assert c.browser.active_key == WORK and c.browser.current.cursor == work_cursor
+    assert str(companion.text.string()) == "Second Say window response."
+    c.midi_action("view_conversation")
+    c.midi_action("older_output")
+    assert str(companion.text.string()) == str(c.body.string()) == "First Say window response."
+    publish(c, reply("Third Say window response."), "quick")
+    assert str(companion.text.string()) == "First Say window response."
+    c.midi_action("view_artifact")
+    c.togglePin_(None)
+    assert str(companion.text.string()) == "First Say window response."
+    assert not c.browser.state.types[SAY].following
+    c.midi_action("latest_output")
+    assert c.browser.active_key == WORK
+    assert str(companion.text.string()) == "Third Say window response."
+    assert c.browser.state.types[SAY].following
+
+    job = Job("say-window-stream", c.context.snapshot(), "quick", Cancellation())
+    c.coordinator.lane_jobs["quick"] = job
+    c.coordinator.active_lanes = {"quick"}
+    c.coordinator.last_requested_task_revision = c.context.task_revision
+    progress = {"type": "progress", "request_id": job.request_id, "lane": "quick", "job": job,
+                "message": "Reply draft: A streamed Say response"}
+    c.handle_event(progress)
+    assert c.browser.active_key == WORK and str(companion.text.string()) == "A streamed Say response"
+    companion.text.setSelectedRange_((0, 5))
+    c.handle_event({**progress, "message": "Reply draft: A streamed Say response with more words"})
+    assert str(companion.text.string()) == "A streamed Say response"
+    c.browser.select_type(SAY)
+    c.show_selected_output()
+    assert str(c.body.string()) == str(companion.text.string())
+    c.handle_event({"type": "result", "job": job, "response": reply("Completed streamed response."), "elapsed": 0})
+    assert str(companion.text.string()) == "A streamed Say response"
+    c.midi_action("view_artifact")
+    c.midi_action("latest_output")
+    assert c.browser.active_key == WORK and str(companion.text.string()) == "Completed streamed response."
+
+    long_text = "\n".join(f"Line {number}: A complete speaking-note point that remains readable while scrolling."
+                          for number in range(1, 241))
+    publish(c, reply(long_text), "quick")
+    companion.window.setContentSize_((800, 430))
+    companion.window.setFrameOrigin_((220, 160))
+    companion.text.layoutManager().ensureLayoutForTextContainer_(companion.text.textContainer())
+    companion.text.scrollRangeToVisible_((companion.text.textStorage().length() - 1, 1))
+    assert companion.scroll.contentView().bounds().origin.y > 1000
+    bitmap = companion.root.bitmapImageRepForCachingDisplayInRect_(companion.root.bounds())
+    companion.root.cacheDisplayInRect_toBitmapImageRep_(companion.root.bounds(), bitmap)
+    private_write(directory / "say-window-bottom.png", bytes(bitmap.representationUsingType_properties_(A.NSBitmapImageFileTypePNG, {})))
+    c.set_click_through(True)
+    assert companion.window.ignoresMouseEvents() and companion.window.alphaValue() == 1
+    assert companion.text.textColor().alphaComponent() == 1
+    c.set_click_through(False)
+    checkpoint = c.make_checkpoint()
+    expected_frame = capture_placement(companion.window)
+    companion.window.performClose_(None)
+    assert not companion.window.isVisible() and not c.closed and not c.settings.say_window_visible
+    c.restore_session(checkpoint)
+    assert companion.window.isVisible() and c.settings.say_window_visible
+    assert capture_placement(companion.window) == expected_frame
+    assert str(companion.text.string()) == long_text
+    assert companion.window.sharingType() == A.NSWindowSharingNone
+    c.toggleVisibility_(None)
+    assert not companion.window.isVisible()
+    c.toggleVisibility_(None)
+    assert companion.window.isVisible()
+
+
+def check_work_stream(c, directory):
+    source = c.context.snapshot().observations[0]
+    c.browser.select_type(WORK, follow=True)
+    c.show_selected_output()
+    before = len(c.output_history.entries)
+    previous_cursor = c.browser.current.cursor
+    previous_text = c.copy_text()
+    code = "def increment_count(count):\n    return count + 1\n"
+    job = Job("synthetic-work-stream", c.context.snapshot(), "deep", Cancellation())
+    c.coordinator.lane_jobs["deep"] = job
+    c.coordinator.active_lanes = {"deep"}
+    c.coordinator.last_requested_task_revision = c.context.task_revision
+    preview = {"key": "implementation", "title": "Count increment", "presentation": "code",
+               "content": code.splitlines(keepends=True)[0], "complete": False, "source_ids": [source.id]}
+
+    def send(data):
+        c.handle_event({"type": "progress", "request_id": job.request_id, "lane": "deep", "job": job,
+                        "message": "Work draft: " + json.dumps(data)})
+
+    send(preview)
+    assert c.body_scroll.isHidden() and not c.code_scroll.isHidden()
+    assert str(c.code_text.string()) == preview["content"].rstrip("\n")
+    assert "Draft" in str(c.output_title.stringValue())
+    assert c.copy.isEnabled() and not c.export.isEnabled()
+    assert len(c.output_history.entries) == before
+    c.code_text.setSelectedRange_((0, 3))
+    send({**preview, "content": code, "complete": True})
+    assert str(c.code_text.string()) == preview["content"].rstrip("\n") and c.browser.frozen
+    assert c.code_text.selectedRange().length == 3
+    c.save_view_image(directory / "work-stream-held.png")
+    c.latestOutput_(None)
+    assert str(c.code_text.string()) == code.rstrip("\n") and c.copy.isEnabled()
+    assert c.copy_text() == code and not c.export.isEnabled()
+    c.save_view_image(directory / "work-stream-live.png")
+    c.olderOutput_(None)
+    assert c.browser.current.cursor == previous_cursor and c.copy_text() == previous_text
+    send({**preview, "content": code, "complete": True})
+    assert c.copy_text() == previous_text  # Held completed history is not replaced.
+    c.latestOutput_(None)
+    c.togglePin_(None)
+    held_text = str(c.code_text.string())
+    response = Assistance(task="Increment a count", summary="", conversation=[], observed_files=[], open_questions=[],
+                          artifacts=[Artifact(id="implementation", title="Count increment", kind="code", language="python",
+                                              path="", basis="example", content=code, source_ids=[source.id], nodes=[], edges=[],
+                                              annotations=[{"line": 1, "explanation": "Define the count operation."},
+                                                           {"line": 2, "explanation": "Return the incremented count."}])])
+    c.handle_event({"type": "result", "job": job, "response": response, "elapsed": 0})
+    assert str(c.code_text.string()) == held_text and c.held_work_preview is not None
+    assert len(c.output_history.entries) == before + 1
+    c.newerOutput_(None)
+    assert c.current_work_preview() is None and c.copy_text() == code
+    assert not c.code_scroll.isHidden()
+    c.latestOutput_(None)
+    failure = Job("synthetic-work-failure", c.context.snapshot(), "deep", Cancellation())
+    c.coordinator.lane_jobs["deep"] = failure
+    c.coordinator.active_lanes = {"deep"}
+    c.handle_event({"type": "progress", "request_id": failure.request_id, "lane": "deep", "job": failure,
+                    "message": "Work draft: " + json.dumps({**preview, "content": "def unfinished("})})
+    assert c.current_work_preview() is not None
+    c.handle_event({"type": "error", "job": failure, "message": "Synthetic stream interruption"})
+    assert c.current_work_preview()["status"] == "error" and c.copy_text() == "def unfinished("
+    assert c.copy.isEnabled() and not c.export.isEnabled()
+    assert len(c.output_history.entries) == before + 1
+    limited = Job("synthetic-output-limit", c.context.snapshot(), "deep", Cancellation())
+    c.coordinator.lane_jobs["deep"] = limited
+    c.coordinator.active_lanes = {"deep"}
+    c.handle_event({"type": "progress", "request_id": limited.request_id, "lane": "deep", "job": limited,
+                    "message": "Work draft: " + json.dumps({**preview, "content": code, "complete": True})})
+    c.handle_event({"type": "error", "job": limited, "message": "Synthetic output limit", "incomplete": True})
+    assert c.current_work_preview()["status"] == "error"
+    assert c.copy_text() == code and c.copy.isEnabled() and not c.export.isEnabled()
+    assert len(c.output_history.entries) == before + 1
+    assert "interrupted" in str(c.output_title.stringValue())
+    c.save_view_image(directory / "work-output-limit.png")
+    c.work_preview = c.held_work_preview = c.displayed_work_preview = None
+    notes_job = Job("synthetic-missing-notes", c.context.snapshot(), "deep", Cancellation())
+    c.coordinator.lane_jobs["deep"] = notes_job
+    c.coordinator.active_lanes = {"deep"}
+    c.handle_event({"type": "progress", "request_id": notes_job.request_id, "lane": "deep", "job": notes_job,
+                    "message": "Work draft: " + json.dumps({**preview, "content": code, "complete": True})})
+    incomplete = response.model_copy(deep=True)
+    incomplete.artifacts[0].annotations = []
+    incomplete._delivery_notes = [{"reason": "annotations_incomplete", "message": ""}]
+    versions = len(c.browser.current.versions)
+    c.handle_event({"type": "result", "job": notes_job, "response": incomplete, "elapsed": 0})
+    assert c.current_work_preview() is None and c.copy_text() == code
+    assert c.copy.isEnabled() and c.export.isEnabled()
+    assert len(c.browser.current.versions) >= versions
+    c.save_view_image(directory / "work-notes-unavailable.png")
+    c.work_preview = c.held_work_preview = c.displayed_work_preview = None
+    c.render_response()
     c.notice_text = ""
 
 
@@ -146,8 +350,18 @@ def check_capture_frame(c, directory):
     from otsc.capture_region import FRAME_INSET, region_from_rect
 
     before = c.context.revision
+    midi_events, now = queue.Queue(), [0]
+    keypad = MidiInput(midi_events, clock=lambda: now[0])
+
+    def press(note):
+        now[0] += .2
+        keypad.receive(SimpleNamespace(type="note_on", channel=0, note=note, velocity=100))
+        c.handle_event(midi_events.get_nowait())
+
     with patch.object(c.coordinator, "request") as inference, patch.object(c.screen, "capture") as capture:
-        c.captureWindow_(None)
+        output_rect = c.window.frame()
+        output_bounds = (*output_rect.origin, *output_rect.size)
+        press(61)
         selector = c.capture_selector
         assert selector.window.isVisible()
         assert selector.window.sharingType() == A.NSWindowSharingNone
@@ -162,6 +376,21 @@ def check_capture_frame(c, directory):
             selector.window.setFrame_display_(selector.window.frameRectForContentRect_(box), True)
             selector.changed()
             assert c.settings.screen_region == region_from_rect(target, primary_top)
+            original = c.settings.screen_region
+            press(49)
+            assert c.settings.screen_region[1] == original[1] - 50
+            press(53)
+            assert c.settings.screen_region[0] == original[0] - 50
+            press(54)
+            press(55)
+            assert c.settings.screen_region == original
+            press(51)
+            assert c.settings.screen_region[2:] == (original[2] + 50, original[3] + 50)
+            press(46)
+            assert c.settings.screen_region == original
+            press(58)
+            assert c.settings.screen_region == selector.selected_region()
+            assert (*c.window.frame().origin, *c.window.frame().size) == output_bounds
         bitmap = selector.view.bitmapImageRepForCachingDisplayInRect_(selector.view.bounds())
         selector.view.cacheDisplayInRect_toBitmapImageRep_(selector.view.bounds(), bitmap)
         png = bytes(bitmap.representationUsingType_properties_(A.NSBitmapImageFileTypePNG, {}))
@@ -172,8 +401,14 @@ def check_capture_frame(c, directory):
         saved = c.settings.screen_region
         assert selector.windowShouldClose_(None) is False
         assert not selector.window.isVisible() and c.settings.screen_region == saved
-        c.captureWindow_(None)
+        press(61)
         assert c.capture_selector.window.isVisible() and c.settings.screen_region == saved
+        press(61)
+        assert not c.capture_selector.window.isVisible() and c.settings.screen_region == saved
+        press(49)
+        assert c.window.frame().origin.y == output_rect.origin.y + 50
+        assert c.settings.screen_region == saved
+        c.window.setFrame_display_(output_rect, True)
         c.capturePrimaryDisplay_(None)
         assert c.settings.screen_region is None and c.capture_selector is None
         c.window.setContentSize_((760, 520))
@@ -192,7 +427,7 @@ def check_capture_frame(c, directory):
 def check_code(c, directory, original):
     c.window.setContentSize_((1100, 800))
     code = original.artifacts[0].model_copy(deep=True)
-    code_key = artifact_key(code.id)
+    code_key = WORK
     source = c.context.snapshot().observations[0].id
     notes = Artifact(id="instructions", title="Instructions", kind="explanation", content="Run the empty-input check.",
                      language="", path="", basis="discussion", source_ids=[source], annotations=[], nodes=[], edges=[])
@@ -200,6 +435,8 @@ def check_code(c, directory, original):
                                     "content": '{"internal_planning_marker":"do not show by default"}'}, deep=True)
     current = original.model_copy(update={"artifacts": [code, notes, plan], "summary": "INTERNAL TASK INFERENCE MARKER"}, deep=True)
     publish(c, current)
+    c.browser.select_type(WORK, follow=True)
+    c.show_selected_output()
     assert not c.debug_mode and c.goal.isHidden() and c.input_scroll.isHidden() and c.status.isHidden()
     assert not hasattr(c, "view") and not hasattr(c, "artifacts")
     assert c.browser.active_key == code_key
@@ -224,7 +461,7 @@ def check_code(c, directory, original):
     publish(c, updated)
     assert c.browser.visible.id == held and c.copy_text() == clean
     assert c.browser.newer_count == 1
-    assert c.browser.state.types[artifact_key(notes.id)].newer_count == 2
+    assert [row[0] for row in c.browser.rows()] == [SAY, WORK, VISUAL]
     assert c.type_buttons[code_key].output_selected and c.type_buttons[code_key].newer_count == 1
     c.save_view_image(directory / "actionable-output.png")
     if hasattr(c, "code_scroll"):
@@ -235,7 +472,7 @@ def check_code(c, directory, original):
             "ruler_frame": str(c.code_scroll.verticalRulerView().frame()),
         }, indent=2))
     with Image.open(directory / "actionable-output.png").convert("RGBA") as picture:
-        row = c.type_buttons[artifact_key(notes.id)].frame()
+        row = c.type_buttons[SAY].frame()
         sidebar = c.types_scroll.frame()
         scale = picture.width / c.root.bounds().size.width
         pixel = picture.getpixel((int((sidebar.origin.x + 7) * scale), int((sidebar.origin.y + row.origin.y + 38) * scale)))
@@ -255,15 +492,15 @@ def check_code(c, directory, original):
         assert c.current_artifact().content == code.content
         press(60)
         assert not c.browser.frozen and c.current_artifact().content == revised_code.content
-        assert c.browser.state.types[artifact_key(notes.id)].newer_count == 2
-        c.chooseOutputType_(c.type_buttons[artifact_key(notes.id)])
+        assert [row[0] for row in c.browser.rows()] == [SAY, WORK, VISUAL]
+        c.chooseOutputType_(c.type_buttons[SAY])
         assert c.browser.frozen and c.browser.newer_count == 0
         notes_cursor = c.browser.visible.id
         press(44)
-        assert c.browser.active_key != artifact_key(notes.id)
+        assert c.browser.active_key != SAY
         press(45)
-        assert c.browser.active_key == artifact_key(notes.id) and c.browser.visible.id == notes_cursor
-        for note, key in ((52, CONTEXT), (56, FILES), (61, EVENTS)):
+        assert c.browser.active_key == SAY and c.browser.visible.id == notes_cursor
+        for note, key in ((52, CONTEXT), (56, FILES)):
             press(note)
             assert c.debug_mode and c.browser.active_key == key
             assert not c.older.isEnabled() and not c.newer.isEnabled()
@@ -272,7 +509,7 @@ def check_code(c, directory, original):
         assert "internal planning marker" in str(c.body.string())
         c.save_view_image(directory / "debug-output.png")
         press(42)
-        assert not c.debug_mode and c.browser.current.kind == "artifact"
+        assert not c.debug_mode and c.browser.current.kind == "work"
         press(47)
         assert c.browser.active_key in {REPLIES, GUIDANCE}
         assert "obs-" not in str(c.body.string())
@@ -343,29 +580,26 @@ def check_diff(c, directory, original):
     patch = next(artifact for artifact in original.artifacts if artifact.kind == "patch")
     c.browser.select_type(artifact_key(patch.id))
     c.show_selected_output()
-    assert not c.code_scroll.isHidden() and not c.diff_selector.isHidden()
-    assert c.copy_text() == patch.content
+    assert c.copy_text() == patch.diff_context.after
+    assert not c.code_scroll.isHidden()
+    assert not hasattr(c, "diff_selector") and not hasattr(c, "next_change")
     assert c.code_text.code_document.diff
     assert c.code_text.code_document.added and c.code_text.code_document.removed
-    assert c.code_scroll.contentView().frame().origin.x >= c.code_scroll.verticalRulerView().frame().size.width
+    clip, ruler = c.code_scroll.contentView(), c.code_scroll.verticalRulerView()
+    assert clip.frame().origin.x + c.code_text.textContainerOrigin().x - clip.bounds().origin.x >= ruler.frame().origin.x + ruler.frame().size.width
     assert all(row.old_line is None for row in c.code_text.code_document.rows if row.kind == "add")
     assert all(row.new_line is None for row in c.code_text.code_document.rows if row.kind == "remove")
     before = c.context.previous_answer
     c.save_view_image(directory / "diff-output.png")
-    c.diff_selector.setSelectedSegment_(1)
-    c.changeDiffView_(c.diff_selector)
-    assert c.copy_text() == patch.diff_context.before
-    assert not c.annotation.isEnabled()
-    c.save_view_image(directory / "current-code.png")
-    c.diff_selector.setSelectedSegment_(2)
-    c.changeDiffView_(c.diff_selector)
+    # A preference restored from an old session cannot hide removals.
+    c.browser.current.code_view = "proposed"
+    c.refresh_body()
+    assert c.code_text.code_document.diff
     assert c.copy_text() == patch.diff_context.after
     assert ast.dump(ast.parse(c.copy_text(explained=True))) == ast.dump(ast.parse(patch.diff_context.after))
     assert "# " in str(c.code_text.string())
     assert c.context.previous_answer == before
-    c.save_view_image(directory / "proposed-code.png")
-    c.diff_selector.setSelectedSegment_(0)
-    c.changeDiffView_(c.diff_selector)
+    c.save_view_image(directory / "annotated-diff.png")
     c.set_click_through(True)
     c.save_view_image(directory / "transparent-diff.png")
     assert c.window.alphaValue() == 1
@@ -381,7 +615,12 @@ def check_image(c, directory, current, code_key, source):
     held = c.browser.visible.id
     response = current.model_copy(update={"artifacts": [current.artifacts[0], image_artifact]}, deep=True)
     publish(c, response)
-    assert c.browser.state.types[artifact_key(image_artifact.id)].newer_count == 0
+    assert c.browser.state.types[VISUAL].newer_count == 0
+    # A newer reply must not detach an in-flight visualization from its request.
+    newer_reply = current.model_copy(update={"artifacts": [], "summary": ""}, deep=True)
+    if newer_reply.conversation:
+        newer_reply.conversation[0].text = "A newer spoken reply while the image is rendering."
+    publish(c, newer_reply, lane="quick")
     picture = Image.new("RGB", (900, 1200), "#eee0ca")
     ImageDraw.Draw(picture).text((60, 100), "SYNTHETIC IMAGE\nNative fit / scroll fixture", fill="#30291f", font_size=44)
     raw = io.BytesIO()
@@ -394,8 +633,8 @@ def check_image(c, directory, current, code_key, source):
         c.accept_image({"job": job, "asset": asset, "seconds": 0})
         assert c.browser.visible.id == held
         assert len(c.browser.state.types[code_key].versions) == before_code_versions
-        assert c.browser.state.types[artifact_key(image_artifact.id)].newer_count == 1
-        c.chooseOutputType_(c.type_buttons[artifact_key(image_artifact.id)])
+        assert c.browser.state.types[VISUAL].newer_count == 1
+        c.chooseOutputType_(c.type_buttons[VISUAL])
         assert not c.image_scroll.isHidden() and c.body_scroll.isHidden()
         c.window.setContentSize_((900, 740))
         assert abs(c.image_view.frame().size.width - c.image_scroll.contentSize().width) < 1

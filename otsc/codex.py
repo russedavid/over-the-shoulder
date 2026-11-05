@@ -13,6 +13,7 @@ from otsc.models import decode_json, response_schema
 from otsc.privacy import private_write, redact
 from otsc.prompts import SYSTEM, build_prompt
 from otsc.providers import latest_image
+from otsc.request_context import request_lane
 from otsc.telemetry import digest, record_progress
 from otsc.workspace import materialize_snapshot, verified_from_snapshot
 
@@ -75,11 +76,25 @@ def codex_command(executable, directory, schema, output, choice, *, fast_mode=No
 
 
 class CodexProvider:
-    def __init__(self, choice, *, fast_mode=None):
+    def __init__(self, choice, *, fast_mode=None, transport_scope=""):
         self.choice = choice.model_copy(deep=True)
         self.fast_mode = choice.fast_mode if fast_mode is None else fast_mode
+        self.transport_scope = transport_scope
         self.last_raw_response = None
         self.last_raw_text = ""
+
+    def prepare_context(self, snapshot, lane, token, progress, *, schema, system, prompt):
+        if self.choice.codex_transport != "app-server" or not self.choice.prepare_context:
+            return
+        from otsc.codex_server import server_for
+
+        server_for(lane, self.transport_scope).generate(self.choice, lane, token, progress, schema=schema, system=system, prompt=prompt,
+                                  snapshot=snapshot, prepare_only=True)
+
+    def invalidate_context(self, snapshot, lane):
+        from otsc.codex_server import server_for
+
+        server_for(lane, self.transport_scope).invalidate_context(snapshot)
 
     def generate(self, snapshot, lane, token, progress):
         files = verified_from_snapshot(snapshot)
@@ -101,10 +116,12 @@ class CodexProvider:
         if self.choice.codex_transport == "app-server":
             from otsc.codex_server import server_for
 
-            result, self.last_raw_text = server_for(lane).generate(
-                self.choice.model_copy(update={"fast_mode": self.fast_mode}), lane, token, progress,
+            transport_lane = request_lane(lane, schema)
+            result, self.last_raw_text = server_for(transport_lane, self.transport_scope).generate(
+                self.choice.model_copy(update={"fast_mode": self.fast_mode}), transport_lane, token, progress,
                 schema=schema, system=system, prompt=prompt,
                 picture=latest_image(snapshot, self.choice.send_images),
+                snapshot=snapshot,
             )
             return result
         executable = shutil.which("codex")
@@ -210,14 +227,21 @@ class CodexProvider:
                             event.get("type") == "item.completed"
                             and event.get("item", {}).get("type") == "agent_message"
                         ):
-                            progress("Codex is validating the proposed artifact…")
+                            progress("Codex is finishing the response…")
                     proc.wait(timeout=5)
                     token.check()
                     if proc.returncode or not output.exists():
                         errors.seek(0)
                         raise RuntimeError("Codex did not complete: " + redact(errors.read()[-700:]))
                     if output.stat().st_size > 200000:
-                        raise RuntimeError("Codex response exceeded the app's size limit")
+                        from otsc.provider_status import ResponseIncomplete
+
+                        with output.open() as received:
+                            self.last_raw_text = received.read(200000)
+                        preview = getattr(progress, "preview_parser", lambda text: "")(self.last_raw_text)
+                        if preview:
+                            progress("Draft: " + preview)
+                        raise ResponseIncomplete("Codex response exceeded the app's size limit; received text remains available.")
                     self.last_raw_text = output.read_text()
                     return decode_json(self.last_raw_text)
                 finally:

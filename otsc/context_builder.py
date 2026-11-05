@@ -115,6 +115,8 @@ class ContextBuilder:
     def request(self):
         if self.closed or self.job or time.monotonic() < self.retry_at:
             return False
+        if self.context.evidence_key() == self.last_input:
+            return False
         snapshot = self.context.snapshot()
         key = (snapshot.session_id, snapshot.evidence_revision)
         if not snapshot.observations or key == self.last_input:

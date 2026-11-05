@@ -277,6 +277,8 @@ class RefreshGateTests(unittest.TestCase):
         held = history.append(original, session_id=context.session_id, goal=context.goal, lane="deep")
         history.freeze()
         ui = SimpleNamespace(coordinator=coordinator, context=context, output_history=history, demo=True,
+                             work_preview=None, held_work_preview=None, hold_selected_work_preview=Mock(),
+                             say_preview=None, hold_say_selection=Mock(),
                              status=Mock(), refresh_passive_views=Mock(), render_response=Mock())
         coordinator.request()
         Controller.handle_event(ui, terminal(coordinator))

@@ -14,9 +14,6 @@ from pathlib import Path
 from otsc.privacy import app_directory, private_directory, redact
 
 FIELDS = {
-    "event_bytes",
-    "event_method",
-    "item_type",
     "request_id",
     "session_id",
     "revision",
@@ -54,15 +51,35 @@ FIELDS = {
     "release_id",
     "config_hash",
     "reasoning",
+    "branch",
+    "previous",
+    "preview_hash",
     "requested_service_tier",
     "image_hash",
     "transport",
+    "presentation",
+    "conversation_turns",
+    "context_action",
+    "preparation",
+    "first_answer_ms",
+    "setup_ms",
+    "cache_write_tokens",
+    "thinking_tokens",
+    "model_context_window",
+    "quota_limit_id",
+    "quota_window",
+    "quota_used_percent",
+    "quota_window_minutes",
+    "quota_resets_at",
+    "event_bytes",
+    "event_method",
+    "item_type",
 }
 
 
 def digest(value):
     raw = value if isinstance(value, str) else json.dumps(value, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(raw.encode()).hexdigest()
+    return hashlib.sha256(raw.encode(errors="surrogatepass")).hexdigest()
 
 
 def release_manifest():
@@ -143,7 +160,7 @@ class TraceStore:
             "release_id": self.release.get("release_id"),
             **clean,
         }
-        data = (json.dumps(row, ensure_ascii=False) + "\n").encode()
+        data = (json.dumps(row, ensure_ascii=True) + "\n").encode()
         try:
             with self.lock:
                 private_directory(self.directory)
@@ -212,7 +229,7 @@ class Progress:
 
     def __call__(self, message):
         self.callback(message)
-        if str(message).startswith(("Draft: ", "Reply draft: ")) and not self.first_output:
+        if str(message).startswith(("Draft: ", "Reply draft: ", "Work draft: ")) and not self.first_output:
             self.first_output = True
             self.record("first_output", first_output_ms=round((time.monotonic() - self.started) * 1000))
 

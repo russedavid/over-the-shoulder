@@ -6,7 +6,7 @@ from Foundation import NSMakeRect, NSObject
 
 from otsc.native import FlippedView, button, color, field, frame, label, popup
 from otsc.privacy import redact
-from otsc.settings import ModelChoice, save_settings
+from otsc.settings import CAPTURE_FILTER_CREDENTIAL, ModelChoice, save_settings
 
 PROVIDERS = ["disabled", "codex", "openai", "gemini", "anthropic", "groq", "compatible"]
 ROLES = ["primary_user", "other_people", "uncertain"]
@@ -31,14 +31,14 @@ class Preferences(NSObject):
         scroll = A.NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, 920, 740))
         scroll.setHasVerticalScroller_(True)
         scroll.setAutohidesScrollers_(True)
-        root = FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, 920, 1200))
+        root = FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, 920, 1490))
         scroll.setDocumentView_(root)
         self.window.setContentView_(scroll)
         frame(label(root, "Choose the models that work beside you", size=21, bold=True), 24, 18, 860, 30)
         frame(
             label(
                 root,
-                "Quick replies run independently. Codex streams responses using your existing sign-in. API keys stay in Keychain.",
+                "Say, Code & Answers, and Visuals run independently. Visual planning uses the deep model; image rendering uses Generated images.",
             ),
             24,
             52,
@@ -47,7 +47,7 @@ class Preferences(NSObject):
         )
         for lane, x, offset in [("quick", 24, 0), ("deep", 474, 0), ("planner", 24, 570), ("image", 474, 570)]:
             choice = getattr(controller.settings, lane)
-            title = {"planner": "Separate planner (when combined mode is off)", "image": "Generated images"}.get(lane, lane.capitalize() + " response")
+            title = {"quick": "Say", "deep": "Code & Answers / visual planning", "planner": "Separate work planner (combined mode off)", "image": "Generated images"}[lane]
             frame(label(root, title, size=16, bold=True), x, 95 + offset, 420, 26)
             fields = {}
             fields["provider"] = popup(root, ["openai", "compatible"] if lane == "image" else PROVIDERS, choice.provider)
@@ -56,17 +56,22 @@ class Preferences(NSObject):
                 ("model", "Model", choice.model, 160),
                 ("base_url", "Base URL", choice.base_url, 198),
                 ("key", "API key", "", 236),
-                ("max_tokens", "Token limit", str(choice.max_tokens), 274),
+                ("max_tokens", "API limit", str(choice.max_tokens), 274),
                 ("reasoning", "Reasoning", choice.reasoning, 312),
             ]:
                 y += offset
                 frame(label(root, title), x, y + 5, 86, 24)
                 fields[key] = field(root, value, "Provider default" if key == "base_url" else "", secure=key == "key")
                 frame(fields[key], x + 88, y, 332, 28)
+            fields["max_tokens"].setToolTip_("API output-token ceiling, including reasoning and teaching notes where the provider counts them. Codex controls its own output ceiling.")
+            fields["reasoning"].setToolTip_("Effort for this category's preferred answer, or its single answer when parallel drafts are off. The Terra draft always uses low/Fast. The deep field also controls visual planning.")
+            fields["max_tokens"].setEnabled_(choice.provider not in {"codex", "disabled"})
             fields["images"] = button(
                 root, "Send screenshot (vision required)", self, "noop:", checkbox=True
             )
             fields["images"].setState_(int(choice.send_images))
+            fields["images"].setEnabled_(not controller.settings.capture_filter_enabled)
+            fields["images"].setToolTip_("Original screenshots are withheld from answer models while the captured-context filter is enabled. OCR still uses the screenshot.")
             frame(fields["images"], x, 348 + offset, 290, 28)
             fields["fast"] = button(root, "Codex Fast", self, "noop:", checkbox=True)
             fields["fast"].setState_(int(choice.fast_mode))
@@ -140,20 +145,42 @@ class Preferences(NSObject):
         combined.setState_(int(s.combined_deep))
         frame(combined, 24, 1024, 850, 28)
         frame(label(root, "Combined mode uses the deep model. Turn it off to use the separate planner configured above."), 24, 1056, 868, 36)
-        frame(self.status, 24, 1100, 635, 70)
-        frame(button(root, "Cancel", self, "cancel:"), 675, 1140, 96, 32)
-        frame(button(root, "Save settings", self, "save:"), 781, 1140, 114, 32)
+        capture_filter = self.fields["capture_filter_enabled"] = button(
+            root, "Filter captured restrictions on AI and outside assistance", self, "filterChanged:", checkbox=True)
+        capture_filter.setState_(int(s.capture_filter_enabled))
+        frame(capture_filter, 24, 1100, 870, 28)
+        frame(label(root, "Jev checks OCR and speech; Sol removes exact clauses. Original screenshots stay out of answer calls while enabled. Save the key in Keychain below, or use JEV_API_KEY."), 24, 1136, 868, 58)
+        frame(label(root, "Jev API key"), 24, 1206, 110, 24)
+        self.fields["capture_filter_key"] = field(root, "", "Leave blank to keep the saved key", secure=True)
+        frame(self.fields["capture_filter_key"], 140, 1200, 754, 28)
+        recovery = self.fields["recover_stalls"] = button(
+            root, "Recover frozen windows (saves task text locally; applies on next launch)", self, "noop:", checkbox=True)
+        recovery.setState_(int(s.recover_stalls))
+        frame(recovery, 24, 1244, 868, 28)
+        parallel = self.fields["parallel_reasoning"] = button(
+            root, "Stream Terra 6.1 low/Fast alongside Say and Code & Answers", self, "noop:", checkbox=True)
+        parallel.setState_(int(s.parallel_reasoning))
+        frame(parallel, 24, 1284, 868, 28)
+        frame(label(root, "Terra uses Codex sign-in and streams first. Each configured model above replaces its draft at the first readable content. Off uses only the configured models."), 24, 1320, 868, 38)
+        frame(self.status, 24, 1370, 635, 50)
+        frame(button(root, "Cancel", self, "cancel:"), 675, 1430, 96, 32)
+        frame(button(root, "Save settings", self, "save:"), 781, 1430, 114, 32)
         self.window.center()
         return self
 
     def noop_(self, sender):
         pass
 
+    def filterChanged_(self, sender):
+        for lane in ("quick", "deep", "planner"):
+            self.fields[lane]["images"].setEnabled_(not bool(sender.state()))
+
     def providerChanged_(self, sender):
         for lane in ("quick", "deep", "planner", "image"):
             fields = self.fields[lane]
             enabled = str(fields["provider"].titleOfSelectedItem()) == "codex"
             fields["fast"].setEnabled_(enabled)
+            fields["max_tokens"].setEnabled_(lane != "image" and str(fields["provider"].titleOfSelectedItem()) not in {"codex", "disabled"})
             if not enabled:
                 fields["fast"].setState_(0)
 
@@ -175,6 +202,8 @@ class Preferences(NSObject):
                     send_images=bool(fields["images"].state()),
                     fast_mode=bool(fields["fast"].state()),
                     codex_transport=getattr(settings, lane).codex_transport,
+                    reuse_context=getattr(settings, lane).reuse_context,
+                    prepare_context=getattr(settings, lane).prepare_context,
                 )
                 if choice.provider not in {"disabled", "codex"} and not choice.model:
                     raise ValueError(f"Enter the {lane} model name")
@@ -184,7 +213,7 @@ class Preferences(NSObject):
                 secret = str(fields["key"].stringValue()).strip()
                 if secret:
                     credentials.append((choice, lane, secret))
-            for key in ("capture_screen", "microphone", "system_audio", "combined_deep", "audio_endpointing"):
+            for key in ("capture_screen", "microphone", "system_audio", "combined_deep", "parallel_reasoning", "audio_endpointing", "capture_filter_enabled", "recover_stalls"):
                 setattr(settings, key, bool(self.fields[key].state()))
             for key in ("microphone_role", "system_role", "transcription", "system_audio_backend"):
                 setattr(settings, key, str(self.fields[key].titleOfSelectedItem()))
@@ -200,6 +229,9 @@ class Preferences(NSObject):
             secret = str(self.fields["transcription_key"].stringValue()).strip()
             if secret and settings.transcription in {"openai", "groq"}:
                 credentials.append((ModelChoice(provider=settings.transcription), "transcription", secret))
+            secret = str(self.fields["capture_filter_key"].stringValue()).strip()
+            if secret:
+                credentials.append((CAPTURE_FILTER_CREDENTIAL, "capture_filter", secret))
             settings.configured = True
             if settings.quick.provider == settings.deep.provider == "disabled":
                 raise ValueError("Enable at least one response provider")

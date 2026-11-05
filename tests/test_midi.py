@@ -21,7 +21,7 @@ class MidiTests(unittest.TestCase):
             47: "view_conversation", 48: "page_up", 49: "up", 50: "page_down", 51: "bigger",
             52: "view_context", 53: "left", 54: "down", 55: "right",
             56: "view_files", 57: "copy_clean", 58: "center", 59: "capture", 60: "latest_output",
-            61: "view_history", 62: "voice_question", 63: "click_through",
+            61: "capture_window", 62: "voice_question", 63: "click_through",
         }
         for number, action in expected.items():
             controller.receive(note(number))

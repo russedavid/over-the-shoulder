@@ -1,14 +1,17 @@
 """Selectable AppKit code/diff text with a separate source-line gutter."""
 
+import difflib
+import math
 from bisect import bisect_left, bisect_right
 
 import AppKit as A
 import objc
 from Foundation import NSMakeRect, NSNotificationCenter
 from pygments.token import Comment, Keyword, Name, Number, String
+from PyObjCTools import AppHelper
 
 from otsc.code_rendering import language_info
-from otsc.native import color
+from otsc.native import ReadingScrollView, color
 from otsc.telemetry import digest
 
 
@@ -20,6 +23,52 @@ def utf16_offsets(text):
 
 
 class CodeTextView(A.NSTextView):
+    @objc.python_method
+    def queue_document_layout(self):
+        if not getattr(self, "code_document", None) or getattr(self, "document_layout_busy", False):
+            return
+        key = (self.document_signature, self.textContainer().containerSize().width)
+        if getattr(self, "complete_layout_key", None) == key or getattr(self, "document_layout_pending", False):
+            return
+        self.document_layout_pending = True
+        AppHelper.callAfter(self.finish_document_layout)
+
+    @objc.python_method
+    def finish_document_layout(self):
+        self.document_layout_pending = False
+        if getattr(self, "document_layout_busy", False) or not getattr(self, "code_document", None):
+            return
+        container = self.textContainer()
+        key = (self.document_signature, container.containerSize().width)
+        if getattr(self, "complete_layout_key", None) == key:
+            return
+        scroll = self.enclosingScrollView()
+        position = scroll.contentView().bounds().origin if scroll else None
+        previous_key = getattr(self, "complete_layout_key", None)
+        at_bottom = bool(scroll and previous_key and previous_key[0] == self.document_signature
+                         and self.frame().size.height > scroll.contentView().bounds().size.height + 1
+                         and position.y + scroll.contentView().bounds().size.height >= self.frame().size.height - 2)
+        self.document_layout_busy = True
+        try:
+            # Set the complete scroll extent once per edit or width change.
+            # Painting still measures and draws only visible rows.
+            layout = self.layoutManager()
+            layout.ensureLayoutForTextContainer_(container)
+            used, extra = layout.usedRectForTextContainer_(container), layout.extraLineFragmentRect()
+            height = math.ceil(max(used.origin.y + used.size.height, extra.origin.y + extra.size.height)
+                               + 2 * self.textContainerInset().height)
+            self.setFrameSize_((self.frame().size.width, max(self.minSize().height, height)))
+            self.complete_layout_key = (self.document_signature, container.containerSize().width)
+            self.row_geometry_key = None
+            if scroll and position is not None:
+                clip = scroll.contentView()
+                limit = max(0, self.frame().size.height - clip.bounds().size.height)
+                left = clip.constrainBoundsRect_(NSMakeRect(-1_000_000, 0, clip.bounds().size.width, clip.bounds().size.height)).origin.x
+                clip.scrollToPoint_((left, limit if at_bottom else min(position.y, limit)))
+                scroll.reflectScrolledClipView_(clip)
+        finally:
+            self.document_layout_busy = False
+
     def drawViewBackgroundInRect_(self, rect):
         A.NSGraphicsContext.saveGraphicsState()
         try:
@@ -33,12 +82,14 @@ class CodeTextView(A.NSTextView):
         overlay = bool(self.window() and self.window().ignoresMouseEvents())
         (A.NSColor.clearColor() if overlay else color("fffdf9")).setFill()
         A.NSRectFillUsingOperation(rect, A.NSCompositingOperationCopy)
-        if overlay:
-            return
         for row, bounds in self.visible_row_rects():
-            if row.kind in {"add", "remove"}:
-                color("e6f3e8" if row.kind == "add" else "fbe8e7").setFill()
-                A.NSRectFill(NSMakeRect(0, bounds.origin.y, self.bounds().size.width, bounds.size.height))
+            if row.kind in {"add", "remove", "change", "indent"}:
+                if not overlay and row.kind != "indent":
+                    color({"add": "e6f3e8", "remove": "fbe8e7", "change": "fff0bd"}[row.kind]).setFill()
+                    A.NSRectFill(NSMakeRect(0, bounds.origin.y, self.bounds().size.width, bounds.size.height))
+                # Keep an opaque, narrow change marker in transparent mode.
+                color({"add": "18703b", "remove": "aa3438", "change": "896500", "indent": "857a63"}[row.kind]).setFill()
+                A.NSRectFill(NSMakeRect(1, bounds.origin.y, 3, bounds.size.height))
 
     @objc.python_method
     def row_rects(self, row_slice=None):
@@ -105,6 +156,21 @@ class CodeTextView(A.NSTextView):
         selection = self.selectedRange()
         scroll = self.enclosingScrollView()
         origin = scroll.contentView().bounds().origin if scroll else None
+        anchor = None
+        previous = getattr(self, "code_document", None)
+        if previous and origin and origin.y > 0 and getattr(self, "source_path", None) == path:
+            visible = self.visible_row_rects()
+            first = next(((row, rect) for row, rect in visible if rect.origin.y + rect.size.height > origin.y), None)
+            if first:
+                old_index = next((i for i, row in enumerate(previous.rows) if row is first[0]), None)
+                if old_index is not None:
+                    matches = difflib.SequenceMatcher(None, [r.text for r in previous.rows], [r.text for r in document.rows],
+                                                     autojunk=max(len(previous.rows), len(document.rows)) > 500)
+                    for old_start, new_start, length in matches.get_matching_blocks():
+                        if old_start <= old_index < old_start + length:
+                            anchor = (new_start + old_index - old_start, origin.y - first[1].origin.y)
+                            break
+        self.source_path = path
         self.code_document = document
         text = document.text
         offsets = utf16_offsets(text)
@@ -133,6 +199,11 @@ class CodeTextView(A.NSTextView):
             tone = {"comment": "477356", "hunk": "74634e", "note": "74634e", "add": "185d32", "remove": "9b3034"}.get(row.kind)
             if tone and end > start:
                 rendered.addAttribute_value_range_(A.NSForegroundColorAttributeName, color(tone), (start, end - start))
+            for begin, finish in row.emphasis:
+                if 0 <= begin < finish <= len(row.text):
+                    emphasis_range = (offsets[position + begin], offsets[position + finish] - offsets[position + begin])
+                    rendered.addAttribute_value_range_(A.NSUnderlineStyleAttributeName, A.NSUnderlineStyleSingle, emphasis_range)
+                    rendered.addAttribute_value_range_(A.NSFontAttributeName, A.NSFont.monospacedSystemFontOfSize_weight_(14, A.NSFontWeightBold), emphasis_range)
             if end > start and row.kind not in {"hunk", "note"}:
                 wrapped = paragraph.mutableCopy()
                 indent = len(row.text.expandtabs(4)) - len(row.text.expandtabs(4).lstrip())
@@ -151,9 +222,18 @@ class CodeTextView(A.NSTextView):
             ruler = scroll.verticalRulerView()
             digits = max((len(str(n)) for row in document.rows for n in (row.old_line, row.new_line) if n is not None), default=2)
             ruler.column_width = max(32, digits * 8 + 8)
-            ruler.setRuleThickness_((ruler.column_width * 2 + 20) if document.diff else (ruler.column_width + 10))
+            ruler.setRuleThickness_((ruler.column_width * 2 + 20) if document.diff else (ruler.column_width + 24))
             ruler.setNeedsDisplay_(True)
+        self.finish_document_layout()
+        if scroll and anchor:
+            bounds = self.row_rects((anchor[0], anchor[0] + 1))
+            if bounds:
+                clip = scroll.contentView()
+                y = max(0, min(bounds[0][1].origin.y + anchor[1], self.frame().size.height - clip.bounds().size.height))
+                clip.scrollToPoint_((origin.x, y))
+                scroll.reflectScrolledClipView_(clip)
         self.setNeedsDisplay_(True)
+
 
 
 class LineNumberRuler(A.NSRulerView):
@@ -199,17 +279,17 @@ class LineNumberRuler(A.NSRulerView):
             point = self.convertPoint_fromView_((0, bounds.origin.y), text)
             if point.y + bounds.size.height < 0 or point.y > self.bounds().size.height:
                 continue
-            tone = "18703b" if row.kind == "add" else "aa3438" if row.kind == "remove" else "776956"
+            tone = "18703b" if row.kind == "add" else "aa3438" if row.kind == "remove" else "896500" if row.kind == "change" else "776956"
             attrs = {A.NSFontAttributeName: font, A.NSForegroundColorAttributeName: color(tone), A.NSParagraphStyleAttributeName: paragraph}
             values = (row.old_line, row.new_line) if document.diff else (row.new_line if row.new_line is not None else row.old_line,)
             for index, number in enumerate(values):
                 if number is not None:
                     A.NSString.stringWithString_(str(number)).drawInRect_withAttributes_(NSMakeRect(index * column, point.y + 2, column - 5, 17), attrs)
             if row.marker:
-                A.NSString.stringWithString_(row.marker).drawInRect_withAttributes_(NSMakeRect(column * 2, point.y + 1, 14, 18), attrs)
+                A.NSString.stringWithString_(row.marker).drawInRect_withAttributes_(NSMakeRect(column * (2 if document.diff else 1), point.y + 1, 14, 18), attrs)
 
 
-class CodeScrollView(A.NSScrollView):
+class CodeScrollView(ReadingScrollView):
     def tile(self):
         if getattr(self, "tiling", False):
             return
@@ -220,20 +300,14 @@ class CodeScrollView(A.NSScrollView):
             document = self.documentView()
             if not self.rulersVisible() or ruler is None or document is None:
                 return
-            # Reserve the gutter without repeatedly invalidating TextKit layout.
-            # TextKit owns document height; its minimum follows the viewport.
+            # AppKit owns clip geometry and ruler insets. Changing its clip
+            # frame after super.tile() makes the scrollbar and text disagree.
             clip = self.contentView()
             frame = clip.frame()
-            left = max(frame.origin.x, ruler.frame().origin.x + ruler.frame().size.width)
-            width = max(1, frame.size.width - (left - frame.origin.x))
-            if abs(left - frame.origin.x) > .01 or abs(width - frame.size.width) > .01:
-                clip.setFrame_(NSMakeRect(left, frame.origin.y, width, frame.size.height))
             minimum = document.minSize()
             if abs(minimum.height - frame.size.height) > .01:
                 document.setMinSize_((minimum.width, frame.size.height))
-            size = document.frame().size
-            if abs(size.width - width) > .01 or size.height < frame.size.height:
-                document.setFrameSize_((width, max(size.height, frame.size.height)))
+            document.queue_document_layout()
         finally:
             self.tiling = False
 
@@ -243,20 +317,17 @@ def code_scroll(parent):
     scroll.setHasVerticalScroller_(True)
     scroll.setAutohidesScrollers_(True)
     scroll.setBorderType_(A.NSBezelBorder)
-    # Use a real gutter beside the text, rather than overlay rulers whose
-    # negative scroll origins conflict with ordinary top-of-file navigation.
-    scroll.setAutomaticallyAdjustsContentInsets_(False)
-    scroll.setContentInsets_((0, 0, 0, 0))
-    scroll.contentView().setAutomaticallyAdjustsContentInsets_(False)
-    scroll.contentView().setContentInsets_((0, 0, 0, 0))
+    scroll.setAutomaticallyAdjustsContentInsets_(True)
+    scroll.contentView().setAutomaticallyAdjustsContentInsets_(True)
     text = CodeTextView.alloc().initWithFrame_(NSMakeRect(0, 0, 350, 300))
     text.setEditable_(False)
     text.setSelectable_(True)
     text.setRichText_(False)
-    text.setVerticallyResizable_(True)
+    text.setVerticallyResizable_(False)
     text.setHorizontallyResizable_(False)
     text.setAutoresizingMask_(A.NSViewWidthSizable)
     text.textContainer().setWidthTracksTextView_(True)
+    text.textContainer().setHeightTracksTextView_(False)
     text.textContainer().setContainerSize_((350, 10_000_000))
     text.setTextContainerInset_((12, 12))
     text.setBackgroundColor_(color("fffdf9"))

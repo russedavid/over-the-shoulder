@@ -1,8 +1,12 @@
 # Quick-response model replacement
 
-## Active configuration — October 11, 2026
+## Current configuration — November 15, 2026
 
-Quick replies now use **GPT-6 Luna / none / Fast**, through the existing Codex sign-in. The saved Spark quick configuration migrates on load, including if an older running application writes its old settings on exit. Non-Spark choices, other providers, and the deep/OCR/context/planning configuration are preserved.
+Say and Code & Answers use GPT-6 Astra low/Fast as their preferred answer model, with a GPT-6.1 Terra low/Fast draft running alongside each by default. The first readable preferred content replaces the draft; the categories remain independent. The parallel checkbox can use only the configured model. The checks below preserve their historical model settings and results.
+
+## Earlier configuration — October 11, 2026
+
+At this checkpoint, quick replies used **GPT-6 Luna / none / Fast**, through the existing Codex sign-in. Saved Spark quick settings migrated to that default on load, including settings written by an older app on exit. That migration now selects the current quick default. Non-Spark choices, other providers, and the deep/OCR/context/planning configuration are preserved.
 
 Three live synthetic quick-response checks passed the existing schema and source validation and correctly cited the other participant: missing readings versus zero, the exact HTTP 500–599 boundary, and uncertainty about a function body that is not visible. Response times were 9.48, 5.60, and 6.51 seconds. This small assistant-reviewed compatibility check is not a general quality or latency benchmark. No microphone, screen, private recording, or API key was used.
 

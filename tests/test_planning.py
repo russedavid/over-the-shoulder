@@ -99,9 +99,10 @@ class TaskPlanningTests(unittest.TestCase):
         specification = plan(self.source, [section("distances", schema={"type": "array", "items": {"type": "number"}}),
                                            section("explanation", "text")])
         result, _, _ = self.run_answer(specification, {"distances": ["invented"], "explanation": "Check closure notices."})
-        self.assertIn("could not be validated: distances", result.summary)
-        self.assertEqual([a.id for a in result.artifacts], ["explanation", "_assistance_plan"])
-        self.assertEqual(result._delivery_notes[-1]["kind"], "section_rejected")
+        self.assertNotIn("could not be validated", result.summary)
+        self.assertEqual([a.id for a in result.artifacts], ["distances", "explanation", "_assistance_plan"])
+        self.assertIn("invented", result.artifacts[0].content)
+        self.assertEqual(result._delivery_notes[-1]["kind"], "section_format_fallback")
 
     def test_code_remains_annotated_and_copyable(self):
         value = dict(content="answer = 42\n", language="python", path="", basis="example",
@@ -131,9 +132,10 @@ class TaskPlanningTests(unittest.TestCase):
             checked_data_schema(json.dumps(nested))
         self.assertIn("null", structured_text([False, None, 0]))
 
-    def test_reusing_without_an_existing_plan_fails_explicitly(self):
-        with self.assertRaises(ValueError):
-            self.run_answer(None, {}, reuse=True)
+    def test_missing_plan_falls_back_to_one_answer_call(self):
+        result, _, answer = self.run_answer(None, {"instructions": "Check closure notices."}, reuse=True)
+        self.assertEqual(len(answer.calls), 1)
+        self.assertEqual(result.artifacts[0].content, "Check closure notices.")
 
     def test_plan_survives_session_restore_and_new_task_clears_it(self):
         from otsc.sessions import checkpoint, load_session, restore_context, save_session

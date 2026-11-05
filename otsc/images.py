@@ -29,7 +29,8 @@ def image_path(data):
     if not isinstance(data, dict):
         raise ValueError("Invalid generated image descriptor")
     identity, expected = data.get("asset_id", ""), data.get("sha256", "")
-    if not re.fullmatch(r"[0-9a-f]{32}", identity) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+    if (not isinstance(identity, str) or not isinstance(expected, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", identity) or not re.fullmatch(r"[0-9a-f]{64}", expected)):
         raise ValueError("No verified generated image is attached")
     root = app_directory() / "generated-images"
     path = root / (identity + ".png")

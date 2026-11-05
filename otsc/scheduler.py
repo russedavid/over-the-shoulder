@@ -11,6 +11,8 @@ from uuid import uuid4
 from otsc.context import ContextStore, Snapshot
 from otsc.models import Assistance, NoAnswerUpdate
 from otsc.privacy import redact
+from otsc.provider_status import ResponseIncomplete
+from otsc.settings import DEFAULT_HOURLY_REQUESTS
 from otsc.telemetry import Progress, digest
 
 
@@ -93,7 +95,7 @@ def answer_fingerprint(response, observations=()):
 
 
 class Coordinator:
-    def __init__(self, context: ContextStore, provider_for_lane, *, hourly_limit=120, trace=None, independent_quick=False):
+    def __init__(self, context: ContextStore, provider_for_lane, *, hourly_limit=DEFAULT_HOURLY_REQUESTS, trace=None, independent_quick=False):
         self._state_lock = threading.RLock()
         self.context, self.provider_for_lane = context, provider_for_lane
         self.events = queue.Queue()
@@ -193,6 +195,11 @@ class Coordinator:
     def request_independent(self, *, manual=False):
         if self.closed:
             return False
+        if not manual:
+            key = self.context.evidence_key()
+            if all(lane in self.active_lanes or self.lane_evidence.get(lane) == key for lane in self.queues):
+                self.last_requested_revision = self.context.revision
+                return False
         snapshot = replace(self.context.snapshot(), automatic_refresh=not manual)
         if not snapshot.observations:
             if manual:
@@ -278,6 +285,7 @@ class Coordinator:
             job = self.queues[lane].get()
             if job is None:
                 return
+            provider = None
             try:
                 job.token.check()
                 provider = self.provider_for_lane(lane)
@@ -316,7 +324,15 @@ class Coordinator:
                                           elapsed_ms=round((time.monotonic() - job.started) * 1000))
                     self.events.put({"type": "unchanged", "job": job, "reason": response.reason})
                     continue
-                response.validate_sources(job.snapshot.observations, json.loads(job.snapshot.verified_files))
+                try:
+                    response.validate_sources(job.snapshot.observations, json.loads(job.snapshot.verified_files))
+                except ValueError:
+                    from otsc.delivery import prepare_response
+
+                    plan, reason, notes = response._task_plan, response._refresh_reason, response._delivery_notes
+                    response = prepare_response(response.model_dump(), job.snapshot, lane, job.token, progress)
+                    response._task_plan, response._refresh_reason = plan, reason
+                    response._delivery_notes = [*notes, *response._delivery_notes]
                 if self.trace:
                     self.trace.record(
                         "generation_finished",
@@ -346,6 +362,9 @@ class Coordinator:
                     )
                 self.events.put({"type": "cancelled", "job": job})
             except Exception as error:
+                from otsc.providers import invalidate_provider_context
+                if provider is not None:
+                    invalidate_provider_context(provider, job.snapshot, lane)
                 if lane == "deep":
                     # A failed review is not evidence that nothing changed.
                     # Preserve quick assistance when the deeper provider fails.
@@ -361,7 +380,8 @@ class Coordinator:
                         elapsed_ms=round((time.monotonic() - job.started) * 1000),
                     )
                 if not job.token.event.is_set():
-                    self.events.put({"type": "error", "job": job, "message": redact(str(error))[:600]})
+                    self.events.put({"type": "error", "job": job, "message": redact(str(error))[:600],
+                                     "incomplete": isinstance(error, ResponseIncomplete)})
 
     @serialized
     def accept(self, event):

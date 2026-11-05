@@ -74,7 +74,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(len(c.files["file.py"]), 2)
         self.assertIn("not_verified_files", c.workspace_text())
 
-    def test_code_annotations_are_required_and_clean_copy_is_exact(self):
+    def test_code_annotations_are_optional_and_clean_copy_is_exact(self):
         args = dict(
             id="mean",
             kind="code",
@@ -87,8 +87,8 @@ class ContextTests(unittest.TestCase):
             nodes=[],
             edges=[],
         )
-        with self.assertRaises(ValueError):
-            Artifact(**args, annotations=[LineAnnotation(line=1, explanation="Define the function")])
+        partial = Artifact(**args, annotations=[LineAnnotation(line=1, explanation="Define the function")])
+        self.assertEqual(partial.clean_text(), args["content"])
         code = Artifact(
             **args,
             annotations=[

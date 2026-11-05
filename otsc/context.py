@@ -51,6 +51,7 @@ class Snapshot:
     task_plan: str = "{}"
     automatic_refresh: bool = False
     previous_quick_answer: str = "{}"
+    capture_filter_version: str = ""
 
     def prompt_context(self) -> dict:
         observations = []
@@ -91,6 +92,7 @@ class Snapshot:
 
 @dataclass
 class ContextStore:
+    capture_filter_version: str = field(default="", kw_only=True)
     session_id: str = field(default_factory=lambda: uuid4().hex)
     revision: int = 0
     goal: str = ""
@@ -124,6 +126,11 @@ class ContextStore:
         self.evidence_revision += 1
         if task:
             self.task_revision += 1
+
+    def evidence_key(self):
+        """Cheap admission check before copying the full immutable model input."""
+        with self._lock:
+            return self.session_id, self.evidence_revision
 
     def set_goal(self, goal: str) -> bool:
         with self._lock:
@@ -171,7 +178,8 @@ class ContextStore:
             return True
 
     def add(self, kind, text, channel, speaker="not_applicable", *, image_path="", at=None,
-            confidence="direct", reading=None, keep_repeats=False, interrupting=False, observation_id=""):
+            confidence="direct", reading=None, keep_repeats=False, interrupting=False, capture_filter_version="", observation_id="",
+            task_edit=None):
         text = redact(text).strip()
         if not text and reading is None:
             return None
@@ -206,6 +214,7 @@ class ContextStore:
                 at=at if at is not None else self.clock(),
                 confidence=confidence,
                 image_path=image_path,
+                capture_filter_version=capture_filter_version,
                 reading=ScreenReading.model_validate(reading) if reading is not None else None,
             )
             self.observations.append(observation)
@@ -215,7 +224,7 @@ class ContextStore:
             self.observations = [o for o in self.observations if o.kind not in {"speech", "screen"} or o.at >= cutoff]
             self.observations = self.observations[-1000:]
             if not duplicate_screen:
-                self.changed(task=channel == "typed" or interrupting)
+                self.changed(task=(channel == "typed" or interrupting) if task_edit is None else task_edit)
             return observation
 
     def refresh_screen(self, image_path, at):
@@ -308,7 +317,11 @@ class ContextStore:
                     continue
                 selected.append(records[observation.id].model_copy(deep=True))
                 budget -= len(observation.text)
-            selected.sort(key=lambda o: (o.at, o.id))
+            # Captures can share a timestamp. UUID order must not turn an older
+            # utterance into the latest question; preserve arrival order on ties.
+            arrival = {observation.id: index for index, observation in enumerate(
+                [*self.retained_sources.values(), *self.observations])}
+            selected.sort(key=lambda o: (o.at, arrival[o.id]))
             return Snapshot(
                 self.session_id,
                 self.revision,
@@ -334,6 +347,7 @@ class ContextStore:
                 omitted_observation_ids=tuple(omitted),
                 context_updated_through=self.context_updated_through,
                 task_plan=self.task_plan,
+                capture_filter_version=self.capture_filter_version,
             )
 
     def clear(self):

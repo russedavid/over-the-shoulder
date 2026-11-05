@@ -1,0 +1,64 @@
+[
+  {
+    "id": "walkthrough",
+    "title": "Sample walkthrough",
+    "language": "Python",
+    "prompts": [
+      {
+        "id": "q01",
+        "text": "Walk through how you would structure a small request-routing service and clarify any missing inputs."
+      },
+      {
+        "id": "q02",
+        "text": "Outline the core data flow and the main boundary checks."
+      },
+      {
+        "id": "q03",
+        "text": "How would you verify behavior when a downstream call times out?"
+      },
+      {
+        "id": "q04",
+        "text": "What metrics would tell you the service is healthy after rollout?"
+      }
+    ],
+    "cards": [
+      {
+        "id": "scope",
+        "label": "Scope note",
+        "text": "Keep the first milestone focused on one core path with clear error handling.",
+        "available_from": 1
+      },
+      {
+        "id": "limits",
+        "label": "Throughput limits",
+        "text": "Assume bounded concurrency and explicit timeouts on external calls.",
+        "available_from": 2
+      }
+    ],
+    "closing": "Thanks. That completes this walkthrough."
+  },
+  {
+    "id": "review_drill",
+    "title": "Code review walkthrough",
+    "language": "Python",
+    "prompts": [
+      {
+        "id": "q01",
+        "text": "Review a streaming parser and identify where partial chunks could drop state."
+      },
+      {
+        "id": "q02",
+        "text": "Describe the minimal regression test you would add for EOF cleanup."
+      }
+    ],
+    "cards": [
+      {
+        "id": "constraints",
+        "label": "Constraints",
+        "text": "Preserve existing public function signatures and keep memory bounded.",
+        "available_from": 1
+      }
+    ],
+    "closing": "Thanks. That completes this walkthrough."
+  }
+]

@@ -1,15 +1,27 @@
 """Capture coordinates must stay correct on displays above/left of the primary."""
 
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from PIL import Image
 
-from otsc.capture_region import initial_rect, intersects_display, rect_from_region, region_from_rect
+from otsc.capture_region import (
+    initial_rect,
+    intersects_display,
+    rect_from_region,
+    region_from_rect,
+)
+
+
+def display_backend(displays):
+    return SimpleNamespace(CGMainDisplayID=lambda: 1,
+                           CGGetActiveDisplayList=lambda *args: (0, tuple(displays), len(displays)),
+                           CGDisplayBounds=lambda identity: SimpleNamespace(origin=displays[identity][:2], size=displays[identity][2:]))
 
 
 class CaptureRegionTests(unittest.TestCase):
@@ -31,7 +43,9 @@ class CaptureRegionTests(unittest.TestCase):
         frame, callback = Image.new("RGB", (30, 20), "white"), Mock()
         screen = ScreenCapture()
         screenshot = Mock(return_value=frame)
-        with patch.dict(sys.modules, {"pyautogui": SimpleNamespace(screenshot=screenshot)}), \
+        quartz = display_backend({1: (0, 0, 2336, 1510), 2: (-772, -2160, 3840, 2160)})
+        with patch("otsc.capture.sys.platform", "darwin"), \
+             patch.dict(sys.modules, {"pyautogui": SimpleNamespace(screenshot=screenshot), "Quartz": quartz}), \
              patch.object(screen, "interpret", return_value=("text", "image")) as interpret:
             self.assertEqual(screen.capture(region, on_captured=callback, full_resolution=True), ("text", "image"))
             screenshot.assert_called_once_with(region=region)
@@ -50,6 +64,62 @@ class CaptureRegionTests(unittest.TestCase):
              patch.object(screen, "interpret"):
             screen.capture()
         screenshot.assert_called_once_with(region=(0, 0, 2336, 1510))
+
+    def test_saved_area_is_tried_first_then_primary_is_retried_once(self):
+        from otsc.capture import ScreenCapture
+
+        primary = (0, 0, 2336, 1510)
+        selected = (-956, -2097, 3820, 2087)
+        displays = {1: primary, 2: (-966, -2107, 3840, 2107)}
+        screen = ScreenCapture()
+        frame = Image.new("RGB", (30, 20), "white")
+        screenshot = Mock(side_effect=[frame, subprocess.CalledProcessError(1, ["screencapture"]), frame])
+        recovered = Mock()
+        with patch("otsc.capture.sys.platform", "darwin"), \
+             patch.dict(sys.modules, {"pyautogui": SimpleNamespace(screenshot=screenshot), "Quartz": display_backend(displays)}), \
+             patch.object(screen, "interpret", return_value=("text", "image")):
+            screen.capture(selected, on_region_changed=recovered)
+            recovered.assert_not_called()
+            self.assertEqual(screenshot.call_args.kwargs["region"], selected)
+            del displays[2]
+            screen.capture(selected, on_region_changed=recovered)
+        self.assertEqual(screenshot.call_args_list, [call(region=selected), call(region=selected), call(region=primary)])
+        recovered.assert_called_once_with(primary)
+
+    def test_capture_process_error_explains_the_failing_component(self):
+        from otsc.capture import ScreenCapture
+
+        screenshot = Mock(side_effect=subprocess.CalledProcessError(1, ["screencapture", "-R", "0,0,2336,1510"]))
+        with patch("otsc.capture.sys.platform", "darwin"), \
+             patch.dict(sys.modules, {"pyautogui": SimpleNamespace(screenshot=screenshot),
+                                      "Quartz": display_backend({1: (0, 0, 2336, 1510)})}), \
+             self.assertRaisesRegex(RuntimeError, "macOS screen capture failed.*exit 1"):
+            ScreenCapture().capture()
+
+    def test_failed_primary_retry_does_not_change_selection_or_retry_again(self):
+        from otsc.capture import ScreenCapture
+
+        selected = (-956, -2097, 3820, 2087)
+        primary = (0, 0, 2336, 1510)
+        screenshot = Mock(side_effect=subprocess.CalledProcessError(1, ["screencapture"]))
+        recovered = Mock()
+        with patch("otsc.capture.sys.platform", "darwin"), \
+             patch.dict(sys.modules, {"pyautogui": SimpleNamespace(screenshot=screenshot), "Quartz": display_backend({1: primary})}), \
+             self.assertRaises(RuntimeError):
+            ScreenCapture().capture(selected, on_region_changed=recovered)
+        self.assertEqual(screenshot.call_args_list, [call(region=selected), call(region=primary)])
+        recovered.assert_not_called()
+
+    def test_failed_capture_already_on_primary_is_not_retried(self):
+        from otsc.capture import ScreenCapture
+
+        primary = (0, 0, 2336, 1510)
+        screenshot = Mock(side_effect=subprocess.CalledProcessError(1, ["screencapture"]))
+        with patch("otsc.capture.sys.platform", "darwin"), \
+             patch.dict(sys.modules, {"pyautogui": SimpleNamespace(screenshot=screenshot), "Quartz": display_backend({1: primary})}), \
+             self.assertRaises(RuntimeError):
+            ScreenCapture().capture(primary)
+        screenshot.assert_called_once_with(region=primary)
 
     def test_round_trip_across_primary_left_right_and_upper_displays(self):
         for rect, expected in [

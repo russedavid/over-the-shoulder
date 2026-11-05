@@ -142,7 +142,7 @@ class ProviderTests(unittest.TestCase):
         self.assertNotIn("synthetic-private-value", str(error.exception))
         self.assertIn("429", str(error.exception))
 
-    def test_invalid_model_output_cannot_bypass_annotation_validation(self):
+    def test_missing_annotations_do_not_block_provider_output(self):
         context = ContextStore()
         context.set_goal("Write code")
         payload = sample_response(context.snapshot()).model_dump()
@@ -169,8 +169,8 @@ class ProviderTests(unittest.TestCase):
         provider = HTTPProvider(
             ModelChoice(provider="groq", model="test"), FakeCredentials(), transport=httpx.MockTransport(handle)
         )
-        with self.assertRaises(ValueError):
-            provider.generate(context.snapshot(), "quick", Cancellation(), lambda text: None)
+        response = provider.generate(context.snapshot(), "quick", Cancellation(), lambda text: None)
+        self.assertEqual(response.artifacts[0].content, "return None")
 
     def test_codex_uses_existing_cli_in_read_only_snapshot_without_approval_bypass(self):
         command = codex_command(
@@ -332,6 +332,7 @@ class SettingsAudioTests(unittest.TestCase):
             root = Path(temp)
             old = Settings(configured=True).model_dump()
             old["model_defaults_version"] = 1
+            old["deep"]["reasoning"] = "medium"
             del old["deep"]["fast_mode"]
             for update, expected in (({}, True), ({"fast_mode": False}, False), ({"model": "custom-model"}, False)):
                 with self.subTest(update=update):

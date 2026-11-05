@@ -10,12 +10,12 @@ from otsc.settings import Settings, load_settings, save_settings
 
 
 class QuickModelMigrationTests(unittest.TestCase):
-    def test_default_reaches_codex_with_none_reasoning_and_fast_processing(self):
+    def test_default_reaches_codex_with_low_reasoning_and_fast_processing(self):
         with tempfile.TemporaryDirectory() as temp:
             quick = load_settings(Path(temp)).quick
         command = codex_command("codex", Path("/tmp/work"), Path("/tmp/schema"), Path("/tmp/out"), quick)
-        self.assertEqual(command[command.index("--model") + 1], "gpt-6-luna")
-        self.assertIn('model_reasoning_effort="none"', command)
+        self.assertEqual(command[command.index("--model") + 1], "gpt-6-astra")
+        self.assertIn('model_reasoning_effort="low"', command)
         self.assertIn('service_tier="fast"', command)
 
     def test_spark_migrates_including_old_app_saves_without_changing_other_settings(self):
@@ -32,9 +32,9 @@ class QuickModelMigrationTests(unittest.TestCase):
                     for _ in range(2):
                         (root / "settings.json").write_text(json.dumps(old))
                         migrated = load_settings(root)
-                        self.assertEqual(migrated.model_defaults_version, 3)
-                        self.assertEqual(migrated.quick.model, "gpt-6-luna")
-                        self.assertEqual(migrated.quick.reasoning, "none")
+                        self.assertEqual(migrated.model_defaults_version, 4)
+                        self.assertEqual(migrated.quick.model, "gpt-6-astra")
+                        self.assertEqual(migrated.quick.reasoning, "low")
                         self.assertTrue(migrated.quick.fast_mode)
                         self.assertEqual(migrated.quick.max_tokens, 2400)
                         for key, value in old.items():

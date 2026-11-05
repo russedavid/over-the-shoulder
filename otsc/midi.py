@@ -32,7 +32,7 @@ NOTE_ACTIONS = {
     58: "center",             # 2
     59: "capture",            # 3
     60: "latest_output",      # Enter
-    61: "view_history",       # M5
+    61: "capture_window",     # M5
     62: "voice_question",     # 0
     63: "click_through",      # .
 }
