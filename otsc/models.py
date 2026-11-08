@@ -217,8 +217,13 @@ class Artifact(ArtifactContent):
         if self.kind == "image":
             try:
                 data = json.loads(self.content)
-                state = {"pending": "Generating image…", "ready": "Generated image", "failed": "Image generation failed"}.get(data.get("status"), "Image")
-                return "\n\n".join(str(value) for value in (state, data.get("caption"), data.get("error"), data.get("prompt")) if value)
+                status = data.get("status")
+                state = {"pending": "Generating image…", "ready": "Generated image", "failed": "Image generation failed"}.get(
+                    status if isinstance(status, str) else "", "Image")
+                # Drawing instructions remain in the artifact's raw content for
+                # generation and Debug, not in the ordinary output pane.
+                return "\n\n".join(value for value in (state, data.get("caption"), data.get("error"))
+                                   if isinstance(value, str) and value)
             except (ValueError, TypeError, AttributeError):
                 return self.content
         if self.kind == "code":

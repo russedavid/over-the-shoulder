@@ -1,5 +1,6 @@
 """Generated diagram images: bounded provider calls and host-verified PNG assets."""
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -77,42 +78,53 @@ class ImageProvider:
         body = {"model": self.choice.model, "prompt": prompt, "size": "1536x1024", "quality": "high", "output_format": "png"}
         headers = {"Authorization": "Bearer " + key} if key else {}
         record_progress(progress, "provider_request", provider=self.choice.provider, model=self.choice.model, prompt_hash=digest(prompt))
-        with httpx.Client(timeout=httpx.Timeout(600, connect=20), transport=self.transport, follow_redirects=False) as client:
-            token.on_cancel(client.close)
-            token.check()
-            if request.get("reference"):
-                reference = image_path(request["reference"])
-                endpoint = "/images/edits"
-                arguments = dict(data=body, files={"image": ("previous-design.png", reference.read_bytes(), "image/png")})
-            else:
-                endpoint, arguments = "/images/generations", dict(json=body)
-            with client.stream("POST", self.choice.endpoint() + endpoint, headers=headers, **arguments) as response:
-                content = bytearray()
-                for chunk in response.iter_bytes():
-                    token.check()
-                    content.extend(chunk)
-                    if len(content) > MAX_IMAGE_BYTES * 4 // 3 + 1_000_000:
-                        raise ValueError("Image provider response exceeds the size limit")
-            token.check()
-            try:
-                payload = json.loads(content)
-            except ValueError:
-                raise RuntimeError(f"Image generation HTTP {response.status_code}: invalid response") from None
-            if response.status_code >= 300:
-                message = payload.get("error", {}).get("message", "Image request failed") if isinstance(payload, dict) else "Image request failed"
-                raise RuntimeError(f"Image generation HTTP {response.status_code}: {redact(message)[:450]}")
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if not isinstance(data, list) or not data or not isinstance(data[0], dict):
-                raise ValueError("Image provider did not return an image")
-            encoded = data[0].get("b64_json", "")
-            if not isinstance(encoded, str):
-                raise ValueError("Image provider returned invalid image data")
-            if len(encoded) > MAX_IMAGE_BYTES * 4 // 3 + 4:
-                raise ValueError("Encoded image exceeds the size limit")
-            result = store_png(base64.b64decode(encoded, validate=True))
-            token.check()
-            record_progress(progress, "image_generated", image_hash=result["sha256"])
-            return result
+        status, content = asyncio.run(self._request(request, body, headers, token))
+        token.check()
+        try:
+            payload = json.loads(content)
+        except ValueError:
+            raise RuntimeError(f"Image generation HTTP {status}: invalid response") from None
+        if status >= 300:
+            message = payload.get("error", {}).get("message", "Image request failed") if isinstance(payload, dict) else "Image request failed"
+            raise RuntimeError(f"Image generation HTTP {status}: {redact(message)[:450]}")
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            raise ValueError("Image provider did not return an image")
+        encoded = data[0].get("b64_json", "")
+        if not isinstance(encoded, str):
+            raise ValueError("Image provider returned invalid image data")
+        if len(encoded) > MAX_IMAGE_BYTES * 4 // 3 + 4:
+            raise ValueError("Encoded image exceeds the size limit")
+        result = store_png(base64.b64decode(encoded, validate=True))
+        token.check()
+        record_progress(progress, "image_generated", image_hash=result["sha256"])
+        return result
+
+    async def _request(self, request, body, headers, token):
+        # Closing a synchronous client from another thread can leave its read
+        # blocked until timeout. Cancel the pending I/O on its own event loop.
+        loop, task = asyncio.get_running_loop(), asyncio.current_task()
+        token.on_cancel(lambda: loop.call_soon_threadsafe(task.cancel))
+        token.check()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=20), transport=self.transport,
+                                         follow_redirects=False) as client:
+                if request.get("reference"):
+                    reference = image_path(request["reference"])
+                    endpoint = "/images/edits"
+                    arguments = dict(data=body, files={"image": ("previous-design.png", reference.read_bytes(), "image/png")})
+                else:
+                    endpoint, arguments = "/images/generations", dict(json=body)
+                async with client.stream("POST", self.choice.endpoint() + endpoint, headers=headers, **arguments) as response:
+                    content = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        token.check()
+                        content.extend(chunk)
+                        if len(content) > MAX_IMAGE_BYTES * 4 // 3 + 1_000_000:
+                            raise ValueError("Image provider response exceeds the size limit")
+                return response.status_code, content
+        except asyncio.CancelledError:
+            raise Cancelled() from None
 
 
 @dataclass

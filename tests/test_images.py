@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import json
@@ -67,6 +68,22 @@ class ImageTests(unittest.TestCase):
                 image_path(data)
         with self.assertRaises(Exception):
             store_png(b"<svg>not an image</svg>")
+
+    def test_image_fallback_keeps_drawing_instructions_out_of_the_output(self):
+        for status in ("pending", "failed", "ready", {}, None):
+            with self.subTest(status=status):
+                data = dict(status=status, caption="Queue and worker", prompt="Internal drawing instructions",
+                            error="Retry after the service recovers." if status == "failed" else "")
+                artifact = draft().model_copy(update={"content": json.dumps(data)})
+                rendered = artifact.annotated_text()
+                self.assertIn("Queue and worker", rendered)
+                self.assertNotIn("Internal drawing instructions", rendered)
+                self.assertIn("Internal drawing instructions", artifact.content)
+                if status == "failed":
+                    self.assertIn("Retry after the service recovers.", rendered)
+        for content in ("not JSON", "[]", "null"):
+            artifact = draft().model_copy(update={"content": content})
+            self.assertEqual(content, artifact.annotated_text())
 
     def test_provider_generates_and_edits_with_a_trusted_reference(self):
         calls = []
@@ -164,6 +181,41 @@ class ImageTests(unittest.TestCase):
         worker.cancel()
         release.set()
         self.assertTrue(events.get(timeout=2)["cancelled"])
+
+    def test_replacement_interrupts_stalled_headers_and_image_body(self):
+        for stalled_body in (False, True):
+            with self.subTest(stalled_body=stalled_body):
+                events, started = queue.Queue(), threading.Event()
+                requests = []
+
+                class BlockedBody(httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        started.set()
+                        await asyncio.Event().wait()
+                        yield b""
+
+                async def server(request):
+                    requests.append(request)
+                    if len(requests) == 1:
+                        if stalled_body:
+                            return httpx.Response(200, stream=BlockedBody())
+                        started.set()
+                        await asyncio.Event().wait()
+                    return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(png()).decode()}]})
+
+                transport = httpx.MockTransport(server)
+                worker = ImageCoordinator(events, lambda: self.choice, Mock(get=lambda *args: "synthetic"),
+                    provider_factory=lambda choice, credentials: ImageProvider(choice, credentials, transport=transport))
+                try:
+                    worker.submit(response(draft("Original diagram")), "session", 1)
+                    self.assertTrue(started.wait(2))
+                    worker.submit(response(draft("Revised diagram")), "session", 2)
+                    self.assertTrue(events.get(timeout=2)["cancelled"])
+                    replacement = events.get(timeout=2)
+                    self.assertIn("asset", replacement)
+                    self.assertEqual(replacement["job"].task_revision, 2)
+                finally:
+                    worker.close()
 
     def test_live_memory_omits_code_annotations_and_still_receives_completed_images(self):
         from otsc.context import ContextStore

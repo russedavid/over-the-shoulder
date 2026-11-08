@@ -100,7 +100,7 @@ class Settings(BaseModel):
     planner: ModelChoice = Field(default_factory=lambda: ModelChoice(
         provider="codex", model="gpt-6-astra", reasoning="medium", fast_mode=True, max_tokens=12000,
     ))
-    image: ModelChoice = Field(default_factory=lambda: ModelChoice(provider="openai", model="gpt-image-2.5-sunburst"))
+    image: ModelChoice = Field(default_factory=lambda: ModelChoice(provider="openai", model="gpt-image-2.6-sunburst"))
     transcription: Literal["disabled", "local", "groq", "openai"] = "disabled"
     transcription_model: str = ""
     local_asr_model: str = "mlx-community/parakeet-tdt-0.6b-v3"
