@@ -3,7 +3,7 @@ import json
 import threading
 import unittest
 from dataclasses import replace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import httpx
 
@@ -43,8 +43,9 @@ class ContextReuseTests(unittest.TestCase):
         self.assertEqual(update["kind"], "update")
         self.assertEqual(first.reference, second.reference)
         self.assertNotIn(self.context.goal, second.current)
-        self.assertEqual(update["context_set"]["observations"][-1]["text"], "Change the threshold to 5")
-        self.assertEqual(set(update["current_source_ids"]), {o.id for o in self.context.observations})
+        self.assertEqual(update["context_patch"]["observations"]["upsert"][0]["text"], "Change the threshold to 5")
+        self.assertEqual(update["source_ids_delta"], {"append": [self.context.observations[-1].id]})
+        self.assertNotIn("current_source_ids", update)
         self.conversation.commit(second, '{"answer":"updated proposal"}')
         snapshot = self.context.snapshot()
         prompt = json.loads(context_prompt(snapshot))
@@ -65,16 +66,106 @@ class ContextReuseTests(unittest.TestCase):
         self.context.clear()
         self.assertEqual(self.prepare().reset_reason, "task_or_configuration_changed")
 
+    def test_typed_followup_and_verified_edit_send_deltas_without_reopening_the_thread(self):
+        self.context.set_repo("/example/project")
+
+        def with_files(snapshot):
+            prompt = json.loads(context_prompt(snapshot))
+            prompt["context"]["verified_local_files"] = json.loads(snapshot.verified_files)
+            return self.conversation.prepare(snapshot, self.choice, "deep", "System", {}, json.dumps(prompt))
+
+        self.context.set_verified_files("/example/project", {"main.py": "a = 2", "keep.py": "b = 9"})
+        before = self.context.snapshot()
+        self.conversation.commit(with_files(before), "ok", input_tokens=9000, output_tokens=5)
+        self.context.add("note", "Please explain the edit", "typed", "primary_user")
+        self.context.set_verified_files("/example/project", {"main.py": "a = 5", "keep.py": "b = 9"})
+        after = self.context.snapshot()
+        self.assertGreater(after.task_revision, before.task_revision)
+        packet = with_files(after)
+        update = json.loads(packet.current)
+        self.assertEqual(update["kind"], "update")
+        self.assertEqual(update["context_patch"]["verified_local_files"]["set"], {"main.py": "a = 5"})
+        self.assertNotIn("keep.py", packet.current)
+        self.assertFalse(self.conversation.belongs_to(before))
+        self.assertTrue(self.conversation.belongs_to(after))
+        self.conversation.commit(packet, "ok")
+        self.context.set_goal("A different project")
+        self.assertEqual(with_files(self.context.snapshot()).reset_reason, "task_or_configuration_changed")
+
     def test_expired_sources_are_explicitly_ineligible_and_history_is_bounded(self):
         old = self.context.add("speech", "Old question", "system", "other_people")
         self.conversation.commit(self.prepare(), "previous")
         self.context.observations = [o for o in self.context.observations if o.id != old.id]
         packet = self.prepare()
-        self.assertNotIn(old.id, json.loads(packet.current)["current_source_ids"])
-        with patch("otsc.request_context.MAX_CONVERSATION_TURNS", 1):
-            rolled = self.prepare()
-        self.assertEqual(rolled.reset_reason, "history_limit")
+        self.assertEqual(json.loads(packet.current)["source_ids_delta"], {"remove": [old.id]})
+        self.conversation.commit(packet, "answer", input_tokens=255_000, output_tokens=500)
+        rolled = self.prepare()
+        self.assertEqual(rolled.reset_reason, "token_budget")
         self.assertEqual(json.loads(rolled.current)["kind"], "snapshot")
+
+    def test_small_turns_continue_and_metered_usage_is_per_turn(self):
+        for number in range(32):
+            self.context.add("speech", f"Value {number}", "system", "other_people")
+            packet = self.prepare()
+            self.assertEqual(json.loads(packet.current)["kind"], "update" if number else "snapshot")
+            self.conversation.commit(packet, "answer", input_tokens=5000 + number, output_tokens=9, model_window=828400)
+            self.assertEqual(self.conversation.tokens_used, 5009 + number)
+        self.assertEqual(self.conversation.turns, 32)
+        packet = self.prepare()
+        self.conversation.commit(packet, "last answer", input_tokens=46_000, output_tokens=500, model_window=50_000)
+        self.assertEqual(self.prepare().reset_reason, "token_budget")
+
+    def test_unreported_output_keeps_the_reserved_allowance_until_the_next_provider_receipt(self):
+        first = self.prepare()
+        self.conversation.commit(first, "ok", input_tokens=7100)
+        self.assertEqual(self.conversation.tokens_used, 7100 + self.choice.max_tokens)
+        second = self.prepare()
+        self.conversation.commit(second, "ok", input_tokens=7300, output_tokens=35)
+        self.assertEqual(self.conversation.tokens_used, 7335)
+
+    def test_large_fresh_checkpoint_fits_with_latest_evidence_and_without_changing_local_state(self):
+        for n in range(42):
+            self.context.add("speech", f"Observation {n} " + "猫" * 8000, "system", "other_people")
+        new = self.context.add("speech", "Use the revised deadline", "microphone", "primary_user")
+        packet = self.prepare()
+        body = json.loads(packet.current)
+        self.assertLess(packet.projected_input_tokens, 270_000)
+        self.assertLessEqual(packet.projected_input_tokens, packet.input_token_limit)
+        self.assertLess(len((packet.reference + packet.current).encode()), 270_000)
+        self.assertGreater(body["state"]["context"]["budget_omissions"]["observations"], 0)
+        self.assertIn(new.id, body["current_source_ids"])
+        self.assertIn("Use the revised deadline", packet.current)
+        self.assertEqual(len(self.context.observations), 44)
+        self.conversation.commit(packet, "answer", input_tokens=40_000, output_tokens=200)
+        next_packet = self.prepare()
+        self.assertEqual(json.loads(next_packet.current)["kind"], "update")
+        self.assertNotIn("猫", next_packet.current)
+
+    def test_metered_thread_can_grow_beyond_the_size_of_a_fresh_checkpoint(self):
+        for i in range(20):
+            self.context.add("speech", str(i) + "x" * 9900, "system", "other_people")
+        packet = self.prepare()
+        self.assertNotIn("budget_omissions", packet.data["context"])
+        for i in range(20, 27):
+            self.conversation.commit(packet, "ok", input_tokens=50_000, output_tokens=20)
+            self.context.add("speech", str(i) + "x" * 9900, "system", "other_people")
+            packet = self.prepare()
+            self.assertEqual(json.loads(packet.current)["kind"], "update")
+        self.assertEqual(len(packet.data["context"]["observations"]), 27)
+        self.assertLess(packet.projected_input_tokens, 65_000)
+
+    def test_id_lists_reorder_and_capture_refresh_is_only_a_timestamp(self):
+        older = self.context.add("screen", "one screen", "screen", image_path="synthetic.png")
+        speech = self.context.add("speech", "One reply", "system", "other_people")
+        self.conversation.commit(self.prepare(), "answer")
+        self.context.refresh_screen("synthetic.png", speech.at + .001)
+        # Use a deterministic clock after the refreshed observation.
+        self.context.clock = lambda: speech.at + 1
+        packet = self.prepare(snapshot=self.context.snapshot())
+        patch_rows = json.loads(packet.current)["context_patch"]["observations"]
+        self.assertEqual(patch_rows["timestamps"], {older.id: speech.at + .001})
+        self.assertNotIn("upsert", patch_rows)
+        self.assertEqual(patch_rows["order"], [speech.id, older.id])
 
     def test_perception_filters_and_image_requests_are_isolated(self):
         for lane in ("ocr", "screen_filter", "audio_filter", "context_builder", "annotation_repair"):

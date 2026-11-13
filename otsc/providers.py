@@ -53,7 +53,8 @@ def conversation_messages(prompt, packet=None, history=()):
     for question, answer in history:
         messages.extend([{"role": "user", "content": "CURRENT\n" + question},
                          {"role": "assistant", "content": answer}])
-    messages.append({"role": "user", "content": ("CURRENT\n" + packet.current) if packet and packet.data is not None else prompt})
+    message = (("CURRENT\n" if packet.data is not None else "") + packet.current) if packet else prompt
+    messages.append({"role": "user", "content": message})
     return messages
 
 
@@ -340,7 +341,7 @@ class HTTPProvider:
             state.lock.release()
 
     def _locked_generate(self, state, snapshot, lane, token, progress, *, schema, system, prompt, prepare_only=False):
-        key = self.credentials.get(self.choice, "deep" if lane in {"visual", "annotation_repair"} else lane)
+        key = self.credentials.get(self.choice, "deep" if lane in {"visual", "interviewer", "annotation_repair"} else lane)
         if not key and self.choice.provider != "compatible":
             raise ValueError(f"Add the {lane} {self.choice.provider} API key in Settings")
         identity = provider_identity(self.choice, key, self.transport)
@@ -354,7 +355,11 @@ class HTTPProvider:
         retained = (self.choice.provider == "openai" or self.choice.provider == "anthropic" and modern_anthropic(self.choice.model)
                     or deepinfra_claude(self.choice))
         choice = self.choice.model_copy(update={"reuse_context": self.choice.reuse_context and retained})
-        packet = state.conversation.prepare(snapshot, choice, lane, system, schema, prompt, picture=bool(picture))
+        packet = state.conversation.prepare(snapshot, choice, lane, system, schema, prompt, picture=picture or False)
+        if hasattr(progress, "context_sources"):
+            progress.context_sources(packet.source_ids)
+        if not packet.include_picture:
+            picture = None
         if prepare_only:
             if not packet.reference or state.conversation.prepared:
                 return None
@@ -362,8 +367,7 @@ class HTTPProvider:
         if self.choice.provider in {"groq", "compatible"} and not deepinfra_claude(self.choice) and "\n\nRESPONSE SCHEMA\n" not in prompt:
             # JSON-object-only endpoints also need the dynamically chosen contract.
             prompt += "\n\nRESPONSE SCHEMA\n" + json.dumps(schema)
-            if packet.data is not None:
-                packet.current += "\n\nRESPONSE SCHEMA\n" + json.dumps(schema)
+            packet.current += "\n\nRESPONSE SCHEMA\n" + json.dumps(schema)
         url, headers, body = make_request(
             self.choice,
             prompt,
@@ -400,6 +404,8 @@ class HTTPProvider:
             conversation_turns=state.conversation.turns,
             context_action=packet.reset_reason or "reused",
             preparation=prepare_only,
+            projected_input_tokens=packet.projected_input_tokens,
+            input_token_limit=packet.input_token_limit,
         )
         async def receive():
             nonlocal text, preview, first_answer, completed, stopped_for_length
@@ -537,7 +543,8 @@ class HTTPProvider:
             # Malformed or misindexed block metadata must not truncate the
             # assistant turn supplied to the next request.
             assistant = text
-        state.conversation.commit(packet, text, assistant=assistant)
+        state.conversation.commit(packet, text, assistant=assistant, input_tokens=usage.get("input_tokens"),
+                                  output_tokens=usage.get("output_tokens"), model_window=usage.get("model_context_window"))
         return result
 
 
@@ -559,6 +566,7 @@ def event_usage(provider, event):
             "prompt_tokens": "input_tokens",
             "output_tokens": "output_tokens",
             "completion_tokens": "output_tokens",
+            "model_context_window": "model_context_window",
             "cached_input_tokens": "cached_tokens",
         }
     source = source if isinstance(source, dict) else {}

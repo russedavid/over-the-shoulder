@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from otsc.context import ContextStore
-from otsc.context_builder import ContextBuilder, ContextUpdate, apply_update
+from otsc.context_builder import ContextBuilder, ContextUpdate, apply_update, context_request, memory_view
 from otsc.models import Artifact, Assistance, ContextItem, ContextRemoval, ObservedFile, ScreenReading
 from otsc.perception import read_screen
 from otsc.prompts import build_prompt
@@ -107,6 +107,97 @@ class TimelineTests(unittest.TestCase):
 
 
 class ContextBuilderTests(unittest.TestCase):
+    def test_incremental_request_survives_expiry_failure_and_no_change_commit(self):
+        now = [1000.]
+        context = ContextStore(clock=lambda: now[0])
+        context.set_goal("Help with the current design")
+        captured = []
+
+        class Provider:
+            def generate_json(self, snapshot, lane, token, progress, **request):
+                payload = json.loads(request["prompt"])["context"]
+                captured.append(payload)
+                if len(captured) == 2:
+                    raise RuntimeError("Temporary test failure")
+                return delta().model_dump()
+
+        builder = ContextBuilder(context, Provider)
+        try:
+            earlier = context.add("speech", "Initial question", "system", "other_people")
+            self.assertTrue(builder.request())
+            self.assertFalse(builder.accept(builder.events.get(timeout=2)))  # A successful empty update.
+            self.assertFalse(builder.request())
+            self.assertEqual(context.pending_memory, {})
+            late = context.add("speech", "Important evidence before a long wait", "microphone", "primary_user")
+            now[0] += 305
+            newest = context.add("speech", "What is the deadline now?", "system", "other_people")
+            self.assertNotIn(late.id, {o.id for o in context.snapshot().observations})
+            self.assertTrue(builder.request())
+            builder.accept(builder.events.get(timeout=2))
+            self.assertIn(late.id, context.pending_memory)
+            self.assertNotEqual(context.context_updated_through, context.evidence_revision)
+            builder.retry_at = 0
+            self.assertTrue(builder.request())
+            builder.accept(builder.events.get(timeout=2))
+            self.assertEqual(captured[1]["new_source_ids"], captured[2]["new_source_ids"])
+            self.assertEqual(set(captured[2]["new_source_ids"]), {late.id, newest.id})
+            self.assertNotIn(earlier.id, captured[2]["new_source_ids"])
+            self.assertNotIn("previous_answer", captured[2])
+            self.assertEqual(sum(o["kind"] == "task" for o in captured[2]["observations"]), 0)
+            self.assertEqual(context.context_updated_through, context.evidence_revision)
+            self.assertFalse(builder.request())
+        finally:
+            builder.close()
+
+    def test_pending_batch_is_only_acknowledged_for_evidence_actually_sent(self):
+        context = ContextStore()
+        context.set_goal("Update the facts")
+        provider_calls = []
+
+        class Provider:
+            def generate_json(self, snapshot, lane, token, progress, **kwargs):
+                ids = json.loads(kwargs["prompt"])["context"]["new_source_ids"]
+                if not provider_calls:
+                    progress.context_sources(ids[:1])
+                provider_calls.append(ids)
+                return delta().model_dump()
+
+        builder = ContextBuilder(context, Provider)
+        try:
+            one = context.add("speech", "first revision", "system", "other_people")
+            two = context.add("speech", "second revision", "system", "other_people")
+            self.assertTrue(builder.request())
+            builder.accept(builder.events.get(timeout=2))
+            self.assertTrue(context.pending_memory)
+            self.assertTrue(builder.request())
+            builder.accept(builder.events.get(timeout=2))
+            self.assertFalse(context.pending_memory)
+            self.assertNotIn(provider_calls[0][0], provider_calls[1])
+            self.assertTrue({one.id, two.id} <= set(provider_calls[0]))
+            self.assertFalse(builder.request())
+        finally:
+            builder.close()
+
+    def test_followup_recalls_a_named_source_and_sends_only_changed_or_referenced_files(self):
+        context = ContextStore(clock=lambda: 1000)
+        context.set_goal("Discuss retention")
+        source = context.add("speech", "The archive duration is six days", "microphone", "primary_user")
+        item = ContextItem(id="archive-duration", kind="requirement", text=source.text,
+                           source_ids=[source.id], basis="reported")
+        apply_update(context, context.snapshot(), delta(upsert=[item]))
+        context.verified_files = {"keep.py": "same", "change.py": "before", "old.py": "removed"}
+        previous = context.snapshot()
+        context.clock = lambda: 1400
+        context.verified_files = {"keep.py": "same", "change.py": "after", "new.py": "new"}
+        question = context.add("speech", "Revisit archive-duration.", "system", "other_people")
+        snapshot = context.snapshot()
+        view = memory_view(snapshot, [(snapshot.evidence_revision, question)], context.retained_sources)
+        sent = json.loads(context_request(view, previous, [question.id])["prompt"])["context"]
+        self.assertIn(source.id, [o["id"] for o in sent["observations"]])
+        self.assertEqual(sent["new_source_ids"], [question.id])
+        self.assertEqual(sent["verified_local_files"], {"change.py": "after", "new.py": "new"})
+        self.assertEqual(sent["removed_verified_files"], ["old.py"])
+
     def test_memory_revisions_retire_superseded_notes_without_changing_user_decisions(self):
         context = ContextStore()
         context.set_goal("Draw a service")
@@ -233,6 +324,20 @@ class ContextBuilderTests(unittest.TestCase):
         self.assertEqual(restored.retained_sources[source.id].image_path, "")
         self.assertFalse(restored.verified_files)
 
+    def test_checkpoint_preserves_unreviewed_evidence_that_expired_before_memory_processed_it(self):
+        context = ContextStore(clock=lambda: 1000, pending_memory={})
+        older = context.add("screen", "The previous capacity was 18", "screen", image_path="/private.png")
+        context.clock = lambda: 1400
+        newer = context.add("speech", "The new capacity is 20", "microphone", "primary_user")
+        coordinator = SimpleNamespace(current=None, history=[], pinned=False)
+        with tempfile.TemporaryDirectory() as temp:
+            doc = checkpoint(context, coordinator)
+            self.assertEqual([o.id for o in doc.context.unreviewed_sources], [older.id])
+            restored = restore_context(load_session(save_session(doc, Path(temp) / "session.json")))
+        self.assertEqual(set(restored.pending_memory), {older.id, newer.id})
+        self.assertEqual(restored.pending_memory[older.id][1].text, older.text)
+        self.assertEqual(restored.pending_memory[older.id][1].image_path, "")
+
 
 class PerceptionTests(unittest.TestCase):
     def test_ocr_requires_an_actual_image_and_preserves_structured_evidence(self):
@@ -249,9 +354,9 @@ class PerceptionTests(unittest.TestCase):
             kwargs = provider.generate_json.call_args.kwargs
             self.assertIn("debug logs", kwargs["prompt"])
             self.assertEqual(provider.generate_json.call_args.args[1], "ocr")
-            self.assertEqual(Settings().ocr.model, "gpt-6-astra")
-            self.assertEqual(Settings().ocr.reasoning, "low")
-            self.assertTrue(Settings().ocr.fast_mode)
+            self.assertEqual(Settings().ocr.model, "gpt-6.2-sol")
+            self.assertEqual(Settings().ocr.reasoning, "medium")
+            self.assertEqual(Settings().ocr.service_tier, "priority")
 
     def test_newer_request_or_changed_task_still_rejects_old_answers(self):
         class Provider:

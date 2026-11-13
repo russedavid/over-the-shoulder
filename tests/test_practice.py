@@ -5,19 +5,21 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from otsc.context import ContextStore
+from otsc.interviewer import InterviewBrief
 from otsc.output_history import OutputHistory
-from otsc.practice import PracticeLog, PracticeState, load_decks
+from otsc.practice import PracticeDeck, PracticeLog, PracticeState, load_decks
 from otsc.practice_review import collect_records, export_review, request_timings
 from otsc.session_archive import SessionArchive
 from otsc.sessions import SessionDocument, checkpoint, load_session, save_session
+from otsc.settings import CODEX_ROLES, ModelChoice, Settings
 
 
 class PracticeTests(unittest.TestCase):
     def setUp(self):
-        self.decks = load_decks()
+        self.decks = load_decks(Path(__file__).resolve().parents[1] / "otsc" / "practice_decks.json")
         self.state = PracticeState(deck=self.decks[0], started_at=1)
         self.context = ContextStore(clock=lambda: 100)
         self.state.session_ids.append(self.context.session_id)
@@ -41,6 +43,54 @@ class PracticeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.state.commit(pending, 11)
         self.assertEqual(self.state.cursor, 1)
+
+    def test_adaptive_turns_consume_only_delivered_dialogue_and_survive_restore(self):
+        brief = InterviewBrief(situation="Warehouse manager", facts=["Private fact about shift coverage"])
+        state = PracticeState(deck=PracticeDeck(id="warehouse", title="Warehouse", interviewer=brief))
+        provider = Mock()
+        provider.generate_json.return_value = {"utterance": "Where would you start?"}
+        opening = state.prepare("question")
+        with self.assertRaises(ValueError):
+            state.commit(opening, 10)
+        utterance = state.generate_question(provider, None, lambda _: None, elapsed_seconds=0)
+        opening_input = json.loads(provider.generate_json.call_args.kwargs["prompt"])
+        self.assertEqual(opening_input["public_situation"], brief.situation)
+        self.assertNotIn(brief.facts[0], str(opening_input))
+        self.assertNotIn("private_case", opening_input)
+        state.commit(opening.model_copy(update={"text": utterance}), 10)
+        self.assertEqual(state.current.text, utterance)
+        with self.assertRaisesRegex(ValueError, "your answer"):
+            state.generate_question(provider, None, lambda _: None, elapsed_seconds=2)
+        self.assertEqual(provider.generate_json.call_count, 1)
+        observation = self.context.add("note", "Who covers the late shift?", "typed", "primary_user", at=11)
+        state.hear_candidate(observation)
+        state.hear_candidate(observation)
+        state.hear_candidate(self.context.add("note", "Another speaker.", "typed", "other_people", at=12))
+        restored = PracticeState.model_validate_json(state.model_dump_json())
+        self.assertEqual(restored.interviewer_dialogue(), [{"speaker":"interviewer","text":utterance},
+                         {"speaker":"candidate","text":"Who covers the late shift?"}])
+        restored.generate_question(provider, None, lambda _: None, elapsed_seconds=70)
+        args, kw = provider.generate_json.call_args
+        self.assertEqual(args[1], "interviewer")
+        self.assertFalse(args[0].observations or args[0].goal or args[0].workspace)
+        self.assertEqual(json.loads(kw["prompt"])["dialogue"], restored.interviewer_dialogue())
+        self.assertEqual(json.loads(kw["prompt"])["private_case"]["facts"], brief.facts)
+        self.assertNotIn(brief.facts[0], str(self.context.snapshot().prompt_context()))
+
+    def test_mock_speed_changes_only_codex_tiers(self):
+        live = Settings()
+        baseline = live.model_dump()
+        mock = live.practice_models()
+        for role in CODEX_ROLES:
+            model = getattr(mock, role)
+            self.assertEqual((model.model, model.reasoning, model.service_tier), ("gpt-6.2-sol", "medium", "default"))
+            self.assertEqual(getattr(live, role).service_tier, "priority")
+        self.assertEqual(mock.image, live.image)
+        self.assertEqual(live.model_dump(), baseline)
+        live.quick = ModelChoice(provider="compatible", model="custom")
+        self.assertEqual(live.practice_models().quick, live.quick)
+        live.practice_standard_speed = False
+        self.assertEqual(live.practice_models().deep.service_tier, "priority")
 
     def test_cards_cannot_advance_or_reveal_future_requirements(self):
         self.state = PracticeState(deck=self.decks[0])

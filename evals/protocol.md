@@ -40,3 +40,23 @@ This corpus does not estimate field accuracy, product adoption, long-session beh
 - Hamel Husain and Shreya Shankar, [ready-to-use metrics](https://hamel.dev/blog/posts/evals-faq/should-i-use-ready-to-use-evaluation-metrics.html): derive concrete failure checks from observed problems.
 - Husain and Shankar, [agentic workflow evaluation](https://hamel.dev/blog/posts/evals-faq/how-do-i-evaluate-agentic-workflows.html): task success first, then trajectory diagnostics.
 - Shankar et al., [Who Validates the Validators?](https://people.eecs.berkeley.edu/~bjoern/papers/shankar-validators-uist2024.pdf): evaluator alignment requires scrutiny; model judgments are not inherently authoritative.
+
+## Say and Work routing replay
+
+Run this evaluation to measure whether Jev could skip individual Say and Work calls before the answer worker starts. The evaluator sends both routing questions alongside the existing passage-screening questions. The comparison is against the recorded worker outcome for each pane. Use independent review and positive controls to check whether an unchanged historical answer actually served the user.
+
+Start with one private session journal and either a saved trace file or the directory containing its rotated operational traces. Keep the output in a new private directory outside the application repository.
+
+```sh
+.venv/bin/python -m evals.answer_gate prepare --session "$session_file" --traces "$trace_directory" --output "$run_directory"
+.venv/bin/python -m evals.answer_gate run --directory "$run_directory" --live --workers 4
+.venv/bin/python -m evals.answer_gate score --directory "$run_directory"
+```
+
+Preparation freezes the exact Jev inputs and a separate file of historical outcomes. The archive contains admitted screen and transcript observations. The replay assigns observations to each pane by archive admission time and that pane's actual dispatch boundaries. Previously displayed answers provide the state the gate would have seen. Future observations, the target answer and the recorded dispatch outcome are excluded from the provider request. Uncertain trace boundaries and provider failures forward by default and are reported separately from model-scored decisions.
+
+The live command uses the configured Jev credential and saves each completed capture. Repeat the command to resume. Add `--retry-errors` to retry captures with a recorded provider error. The default cutoff of 0.10 forwards a pane if any pending capture reaches it. The report lists historical updates that would have been missed, unchanged calls that would have been skipped and sensitivity to alternative cutoffs. The experiment does not install that policy in the live application.
+
+For independent assessment, open `blind-review.html` before inspecting predictions, fill a copy of `review-template.json`, and pass its path to `score --review`. You may also pass `--capture-review` with a JSON object containing an author and a list of rows under `rows`. Each row identifies a capture, pane and expected decision using `capture_id`, `lane` and `verdict`. The report shows both the capture prediction and the dispatch decision so a different pending capture cannot hide a missed question.
+
+For a separate latency measurement, run `timing --directory "$run_directory" --live --per-channel 16` under the same module, then repeat `score`. The timing study pairs a screening-only request with a joint request on the same admitted capture and counterbalances their order. It measures provider round trips. The native application’s time to first readable Say or Work output requires a live integration measurement.

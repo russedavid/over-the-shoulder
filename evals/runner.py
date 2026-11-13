@@ -17,7 +17,14 @@ from otsc.planning import TaskPlanningProvider
 from otsc.privacy import app_directory, atomic_private_write
 from otsc.providers import provider_for
 from otsc.scheduler import Cancellation
-from otsc.settings import Credentials, ModelChoice, load_settings
+from otsc.settings import (
+    DEFAULT_CODEX_EFFORT,
+    DEFAULT_CODEX_MODEL,
+    DEFAULT_CODEX_TIER,
+    Credentials,
+    ModelChoice,
+    load_settings,
+)
 from otsc.telemetry import Progress, TraceStore, digest, release_manifest
 
 
@@ -189,10 +196,11 @@ def run_live(
     limit=None,
     inspection=False,
     judge=True,
-    model="gpt-6-astra",
-    reasoning="medium",
+    model=DEFAULT_CODEX_MODEL,
+    reasoning=DEFAULT_CODEX_EFFORT,
     fast_mode=True,
-    judge_model="gpt-6-astra",
+    fast_tier=DEFAULT_CODEX_TIER,
+    judge_model=DEFAULT_CODEX_MODEL,
     output=None,
     reference_check=None,
     case_ids=None,
@@ -207,8 +215,9 @@ def run_live(
         selected = selected[:limit]
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
     directory = Path(output) if output else app_directory() / "evaluations" / run_id
-    choice = ModelChoice(provider="codex", model=model, reasoning=reasoning, fast_mode=fast_mode)
-    judge_choice = ModelChoice(provider="codex", model=judge_model, reasoning="low") if judge else None
+    choice = ModelChoice(provider="codex", model=model, reasoning=reasoning, fast_mode=fast_mode, fast_tier=fast_tier)
+    judge_choice = (ModelChoice(provider="codex", model=judge_model, reasoning=DEFAULT_CODEX_EFFORT,
+                               fast_mode=True, fast_tier=DEFAULT_CODEX_TIER) if judge else None)
     manifest = {
         "release": release_manifest(),
         "generator": choice.model_dump(),

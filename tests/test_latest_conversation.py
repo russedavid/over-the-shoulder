@@ -18,6 +18,20 @@ class RequestRecorder:
 
 
 class LatestConversationTests(unittest.TestCase):
+    def test_say_keeps_dialogue_across_screen_refreshes_and_more_than_twelve_turns(self):
+        context = ContextStore(clock=lambda: 1000)
+        context.set_goal("Discuss the design")
+        question = context.add("speech", "Who owns approval?", "system", "other_people", at=750)
+        for n in range(25):
+            context.add("speech", f"Detail {n}", "microphone", "primary_user", at=800+n)
+            context.add("screen", f"Editor frame {n}", "screen", at=850+n)
+        recorder = RequestRecorder()
+        QuickProvider(recorder, verbal_only=True).generate(context.snapshot(), "quick", Cancellation(), lambda _: None)
+        rows = recorder.request["observations"]
+        self.assertEqual(sum(r["kind"]=="speech" for r in rows), 26)
+        self.assertEqual(sum(r["kind"]=="screen" for r in rows), 3)
+        self.assertIn(question.id, [r["id"] for r in rows])
+
     def test_new_question_remains_focus_with_large_goal_and_old_reply(self):
         context = ContextStore(clock=lambda: 1000)
         context.set_goal("Background reference. " * 1000)

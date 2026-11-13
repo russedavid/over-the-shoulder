@@ -9,10 +9,16 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, model_validator
 
-from otsc.privacy import app_directory, private_write
+from otsc.privacy import app_directory, atomic_private_write
 
 ProviderName = Literal["disabled", "codex", "openai", "gemini", "anthropic", "groq", "compatible"]
 DEFAULT_HOURLY_REQUESTS = 12_000
+DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+DEFAULT_CODEX_EFFORT = "medium"
+DEFAULT_CODEX_TIER = "priority"
+MODEL_DEFAULTS_VERSION = 6
+CODEX_ROLES = ("quick", "deep", "planner", "context_builder", "ocr", "capture_filter_model")
+CODEX_TIER_LABELS = {"default": "Standard", "priority": "Fast", "ultrafast": "Ultrafast"}
 BASE_URLS = {
     "openai": "https://api.openai.com/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
@@ -36,6 +42,7 @@ class ModelChoice(BaseModel):
     max_tokens: int = Field(default=2000, ge=256, le=16000)
     reasoning: str = ""
     fast_mode: bool = False
+    fast_tier: Literal["priority", "ultrafast"] = Field(default="priority", exclude_if=lambda value: value == "priority")
     codex_transport: Literal["app-server", "exec"] = "app-server"
     reuse_context: bool = True
     prepare_context: bool = True
@@ -59,6 +66,10 @@ class ModelChoice(BaseModel):
     def endpoint(self):
         return (self.base_url or BASE_URLS.get(self.provider, "")).rstrip("/")
 
+    @property
+    def service_tier(self):
+        return self.fast_tier if self.fast_mode else "default"
+
     def key_slot(self, role):
         return role + ":" + self.provider + ":" + hashlib.sha256(self.endpoint().encode()).hexdigest()[:12]
 
@@ -67,39 +78,36 @@ class ModelChoice(BaseModel):
 CAPTURE_FILTER_CREDENTIAL = ModelChoice(provider="compatible", model="jev-latest", base_url="https://api.typesafe.ai/v1")
 
 
+def default_codex_model(max_tokens=2000, *, send_images=False):
+    return ModelChoice(provider="codex", model=DEFAULT_CODEX_MODEL, reasoning=DEFAULT_CODEX_EFFORT,
+                       fast_mode=True, fast_tier=DEFAULT_CODEX_TIER, max_tokens=max_tokens, send_images=send_images)
+
+
+def upgrade_previous_model(choice, *, version=4):
+    previous = {("gpt-6-astra", "low"), ("gpt-6-astra", "medium"), ("gpt-6.1-terra", "low"),
+                ("gpt-5.6-sol", "none"), ("gpt-6-luna", "none")}
+    legacy = version <= 4 and (choice.model == "gpt-5.3-codex-spark" or
+                               choice.fast_mode and (choice.model, choice.reasoning) in previous)
+    old_sol = version <= 5 and (choice.model, choice.reasoning, choice.service_tier) == ("gpt-6.2-sol", "high", "ultrafast")
+    if choice.provider == "codex" and (legacy or old_sol):
+        return choice.model_copy(update={"model": DEFAULT_CODEX_MODEL, "reasoning": DEFAULT_CODEX_EFFORT,
+                                         "fast_mode": True, "fast_tier": DEFAULT_CODEX_TIER})
+    return choice
+
+
 class Settings(BaseModel):
-    model_defaults_version: int = Field(default=4, ge=1)
+    model_defaults_version: int = Field(default=MODEL_DEFAULTS_VERSION, ge=1)
+    practice_standard_speed: bool = True
     combined_deep: bool = True
-    parallel_reasoning: bool = True
+    parallel_reasoning: bool = False
     capture_filter_enabled: bool = True
-    capture_filter_model: ModelChoice = Field(default_factory=lambda: ModelChoice(
-        provider="codex", model="gpt-5.6-sol", reasoning="none", fast_mode=True, max_tokens=6000,
-    ))
+    capture_filter_model: ModelChoice = Field(default_factory=lambda: default_codex_model(6000))
     configured: bool = False
-    quick: ModelChoice = Field(
-        default_factory=lambda: ModelChoice(
-            provider="codex", model="gpt-6-astra", reasoning="low", fast_mode=True, max_tokens=1800
-        )
-    )
-    deep: ModelChoice = Field(
-        default_factory=lambda: ModelChoice(
-            provider="codex", model="gpt-6-astra", reasoning="low", fast_mode=True, send_images=True, max_tokens=12000
-        )
-    )
-    ocr: ModelChoice = Field(
-        default_factory=lambda: ModelChoice(
-            provider="codex", model="gpt-6-astra", reasoning="low", fast_mode=True,
-            send_images=True, max_tokens=16000,
-        )
-    )
-    context_builder: ModelChoice = Field(
-        default_factory=lambda: ModelChoice(
-            provider="codex", model="gpt-6-astra", reasoning="low", fast_mode=True, max_tokens=10000,
-        )
-    )
-    planner: ModelChoice = Field(default_factory=lambda: ModelChoice(
-        provider="codex", model="gpt-6-astra", reasoning="medium", fast_mode=True, max_tokens=12000,
-    ))
+    quick: ModelChoice = Field(default_factory=lambda: default_codex_model(1800))
+    deep: ModelChoice = Field(default_factory=lambda: default_codex_model(12000, send_images=True))
+    ocr: ModelChoice = Field(default_factory=lambda: default_codex_model(16000, send_images=True))
+    context_builder: ModelChoice = Field(default_factory=lambda: default_codex_model(10000))
+    planner: ModelChoice = Field(default_factory=lambda: default_codex_model(12000))
     image: ModelChoice = Field(default_factory=lambda: ModelChoice(provider="openai", model="gpt-image-2.6-sunburst"))
     transcription: Literal["disabled", "local", "groq", "openai"] = "disabled"
     transcription_model: str = ""
@@ -121,11 +129,22 @@ class Settings(BaseModel):
     say_window_bounds: tuple[int, int, int, int] = (180, 140, 1024, 600)
     say_window_visible: bool = True
     goal: str = ""
+    active_task_setup: dict | None = None
     project_folder: str = ""
     local_session_memory: bool = True
     recover_stalls: bool = False
     operational_metadata: bool = True
     inspection_enabled: bool = False
+
+    def practice_models(self):
+        if not self.practice_standard_speed:
+            return self
+        updates = {}
+        for role in CODEX_ROLES:
+            model = getattr(self, role)
+            if model.provider == "codex" and model.fast_mode:
+                updates[role] = model.model_copy(update={"fast_mode": False})
+        return self.model_copy(update=updates)
 
 
 def load_settings(directory: Path | None = None) -> Settings:
@@ -148,14 +167,6 @@ def load_settings(directory: Path | None = None) -> Settings:
             data["deep"] = {**deep, "fast_mode": True}
         data["model_defaults_version"] = 2
     if isinstance(data, dict):
-        quick = data.get("quick", {})
-        if isinstance(quick, dict) and quick.get("provider") == "codex" and quick.get("model") == "gpt-5.3-codex-spark":
-            # Retired model: also repair stale settings saved by an older app.
-            # Other providers/models and unrelated preferences remain intact.
-            defaults = Settings().quick
-            data["quick"] = {
-                **quick, "model": defaults.model, "reasoning": defaults.reasoning, "fast_mode": defaults.fast_mode,
-            }
         if data.get("model_defaults_version") == 2:
             data["model_defaults_version"] = 3
         if data.get("model_defaults_version") == 3:
@@ -164,11 +175,19 @@ def load_settings(directory: Path | None = None) -> Settings:
             if data.get("hourly_requests") == 120:
                 data["hourly_requests"] = DEFAULT_HOURLY_REQUESTS
             data["model_defaults_version"] = 4
+        version = data.get("model_defaults_version")
+        if version in (4, 5):
+            for role in CODEX_ROLES:
+                if role in data:
+                    data[role] = upgrade_previous_model(ModelChoice.model_validate(data[role]), version=version).model_dump()
+            if version == 4:
+                data["parallel_reasoning"] = False
+            data["model_defaults_version"] = MODEL_DEFAULTS_VERSION
     return Settings.model_validate(data)
 
 
 def save_settings(settings: Settings, directory: Path | None = None):
-    private_write((directory or app_directory()) / "settings.json", settings.model_dump_json(indent=2))
+    atomic_private_write((directory or app_directory()) / "settings.json", settings.model_dump_json(indent=2))
 
 
 class Credentials:

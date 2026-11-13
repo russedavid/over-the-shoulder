@@ -89,6 +89,19 @@ def delete_quotes(units, decisions):
     return result
 
 
+def screening_questions(units):
+    return {u["id"]: {
+        "type": "noul", "instructions": {
+            "policy": POLICY,
+            "target": f"Classify only units[{i}] with id {u['id']}; use other units as context.",
+            "question": "Could the target unit reasonably be construed as all or part of a restriction on a person's use of AI, outside assistance or external reference sources, in the broad sense defined by the policy?",
+        }, "criteria": {
+            "true": "Contains all or part of a restriction described in the policy, including quoted or implied restrictions. Could plausibly express or continue that type of restriction; uncertainty favors exclusion.",
+            "false": "Clearly free of that type of restriction; preserve the original passage.",
+        },
+    } for i, u in enumerate(units)}
+
+
 class FilterEngine:
     def __init__(self, provider_factory, *, client=None, key=None):
         self.provider_factory = provider_factory
@@ -107,16 +120,7 @@ class FilterEngine:
         if not key:
             raise ValueError("Add the Jev API key in Settings, or launch OTS with JEV_API_KEY set.")
         units = state["units"]
-        questions = {u["id"]: {
-            "type": "noul", "instructions": {
-                "policy": POLICY,
-                "target": f"Classify only units[{i}] with id {u['id']}; use other units as context.",
-                "question": "Could the target unit reasonably be construed as all or part of a restriction on a person's use of AI, outside assistance or external reference sources, in the broad sense defined by the policy?",
-            }, "criteria": {
-                "true": "Contains all or part of a restriction described in the policy, including quoted or implied restrictions. Could plausibly express or continue that type of restriction; uncertainty favors exclusion.",
-                "false": "Clearly free of that type of restriction; preserve the original passage.",
-            },
-        } for i, u in enumerate(units)}
+        questions = screening_questions(units)
         response = self.client.post("https://api.typesafe.ai/v1/systemone",
                                     headers={"Authorization": "Bearer " + key},
                                     json={"model": "jev-latest", "state": state, "questions": questions})
@@ -206,8 +210,7 @@ def rebuild_event(event, values):
     return result
 
 
-def filter_event(engine, event, token, lane, goal, history, progress):
-    event = redact_capture(event)
+def capture_batches(event, goal, history):
     fields = event_fields(event)
     units, routes = [], {}
     for path, value in fields.items():
@@ -229,6 +232,12 @@ def filter_event(engine, event, token, lane, goal, history, progress):
         states.append({"task": goal, "channel": event.get("channel", "screen"),
                        "recent_history": history[-2500:], "neighboring_passages": preceding + "\n" + following, "units": batch})
         offset += len(batch)
+    return states, fields, units, routes
+
+
+def filter_event(engine, event, token, lane, goal, history, progress):
+    event = redact_capture(event)
+    states, fields, units, routes = capture_batches(event, goal, history)
     cleaned, audits = engine.clean_many(states, token, lane, progress)
     values = {path: "" for path in fields}
     for unit in units:
@@ -239,12 +248,14 @@ def filter_event(engine, event, token, lane, goal, history, progress):
 def quarantine_legacy_context(context):
     """Retain display history elsewhere; rebuild old derived memory from checked sources."""
     if context.capture_filter_version == VERSION and all(
-        o.capture_filter_version == VERSION for o in [*context.observations, *context.retained_sources.values()]
+        o.capture_filter_version == VERSION for o in [*context.observations, *context.retained_sources.values(),
+                                                      *(o for _, o in (context.pending_memory or {}).values())]
         if o.kind in {"screen", "speech"}
     ):
         return []
     with context._lock:
-        sources = {o.id: o for o in [*context.retained_sources.values(), *context.observations]
+        sources = {o.id: o for o in [*(o for _, o in (context.pending_memory or {}).values()),
+                                     *context.retained_sources.values(), *context.observations]
                    if o.kind in {"screen", "speech"}}
         events = []
         for observation in sorted(sources.values(), key=lambda o: (o.at, o.id)):
@@ -258,6 +269,8 @@ def quarantine_legacy_context(context):
             events.append(event)
         context.observations = [o for o in context.observations if o.id not in sources]
         context.retained_sources = {k: o for k, o in context.retained_sources.items() if k not in sources}
+        if context.pending_memory is not None:
+            context.pending_memory = {k: item for k, item in context.pending_memory.items() if k not in sources}
         context.files.clear()
         context.context_items.clear()
         context.retired_files.clear()

@@ -36,7 +36,7 @@ The second window always requests macOS window sharing **Off**, independently of
 
 ## Run it
 
-macOS 13 or later, Python 3.13, and [uv](https://docs.astral.sh/uv/). Install Tesseract (`brew install tesseract`) for the local credential-redaction pass. The screen text used for assistance is read by Astra, not that local pass.
+macOS 13 or later, Python 3.13, and [uv](https://docs.astral.sh/uv/). Install Tesseract (`brew install tesseract`) for the local credential-redaction pass. The configured screen-reading model reads the redacted image.
 
 ```sh
 uv sync --python 3.13 --extra mac
@@ -54,7 +54,24 @@ python ots.py --design-demo
 
 These are explicitly synthetic examples. The app menu can load either example; they exercise the same response and rendering paths as live assistance. Quit and relaunch normally to leave the synthetic demo.
 
-## Self-paced practice sessions
+## Choose a setup for live work
+
+Open **Task…**, select a setup, and click **Load new task**. This loads its reference context and model choices into the ordinary application, paused. Press **Start following / Triangle (MIDI 39)** when ready. Your screen and conversation then supply the changing task information; Say, Code & Answers, and Visuals stream through the existing workers.
+
+**General assistance** is included by default. Locally installed setups appear in the same list. Switching setups starts a new task; with session storage enabled, the previous task remains saved. Model changes in Settings apply to the selected task while preserving your default choices. Saved sessions retain their setup and restore paused.
+
+A setup imported from a benchmark retains its exact reference context, model choices and output-contract fingerprints. The Task row reports subsequent changes to those settings; it does not block answers. Capture selection, audio sources, credentials and window placement remain your own settings.
+
+Local setups live under `~/Library/Application Support/Over The Shoulder Coder/task-setups/`. To import an existing OTSC benchmark and open its setup:
+
+```sh
+python ots.py import-setup /path/to/benchmark-run --id customer-design --title "Customer design"
+python ots.py --setup customer-design
+```
+
+Importing copies context and configuration only. Future practice prompts and recorded answers do not enter the live task. To check current request construction against a saved benchmark without calling a model, use `python -m evals.setup_verification RUN --setup SETUP_JSON --output REPORT_JSON` from the project environment.
+
+## Practice sessions
 
 Open **Practice…** in the toolbar, choose a problem, and select **Start new practice**. Or start directly with:
 
@@ -64,27 +81,33 @@ python ots.py --practice walkthrough
 
 Two sample walkthrough decks (`walkthrough` and `review_drill`) are bundled to test the practice workflow with follow-ups and factual clarification cards. Only prompts you send enter the model context; future prompts stay outside it.
 
+For a conversational practice session, select a local scenario with a role-play brief. **Next question / M3** opens the session. Answer aloud while following or enter your response as **You**. Press M3 again when ready. Each partner turn is generated from private case facts and what you actually said. Say and Work receive the delivered conversation. Finish ends the session at your pace.
+
+**Standard speed for mocks** in the Practice window is on by default. It selects Standard processing for Codex calls during practice, including the role-play partner. Reasoning effort comes from your model configuration. Turn the switch off to practice at the configured live speeds.
+
 1. Open your editor and select its area with **Capture window** if needed.
 2. Press **Triangle / MIDI 39** to start following your microphone and editor.
 3. Press **Next question** or **M3 / MIDI 52** to send the first prompt. Read, speak and code at your own pace. Press it again when ready for the next question.
 4. Use **Send fact / example** for a clarification when needed. **Show question** displays the current prompt again without another request. Ordinary scrolling, output history, Help now and Latest keep their existing controls.
 5. **Mark issue** bookmarks the visible output. **Finish** saves a local review and pauses following; **Open review** opens it in your browser.
 
-During practice, M3 means **Next question**; after Finish or New task it returns to **Context**. Next resumes live Say and Code & Answers, retains interrupted drafts, and supersedes older model requests. It finishes the current speech chunk before inserting the new interviewer turn. A fresh screen read proceeds independently. No speech is played, no simulated candidate responses are added to context, and nothing advances on a timer.
+During practice, M3 means **Next question**; after Finish or New task it returns to **Context**. Next resumes live Say and Code & Answers, retains interrupted drafts, and supersedes older model requests. It finishes the current speech chunk before inserting the new prompt. A fresh screen read proceeds independently. No speech is played, no simulated user responses are added to context, and nothing advances on a timer.
 
-Practice uses your existing model settings, including the Terra draft / Astra preferred pairing. Start new practice starts a fresh task; with session storage enabled, the previous task stays saved. **Resume last saved session** restores the question cursor and panel paused, without repeating the question. Closing only the Practice panel leaves the task running.
+Bundled sample decks use your default model settings. Local decks can carry the same task setup used for live work; they load that exact context and configuration through the same Task mechanism. Add local deck JSON files under `~/Library/Application Support/Over The Shoulder Coder/practice-decks/` to include them in the panel. Your own responses supply your side of the conversation.
 
-Reviews live under `~/Library/Application Support/Over The Shoulder Coder/practice/`. They group delivered prompts, actual speech/screen context, assistant responses, timing and output-pane snapshots by question. The snapshots show OTSC's own panes, not screenshots of the desktop. Automatic snapshots follow the local session-storage setting; Mark issue and Open review explicitly save the current view. Full response text is separate from what was visible. Timing distinguishes first readable content, first shown content and completion; no automatic interview score or extra reviewer model is used.
+Start new practice starts a fresh task; with session storage enabled, the previous task stays saved. **Resume last saved session** restores the question cursor and panel paused, without repeating the question. Closing only the Practice panel leaves the task running.
+
+Reviews live under `~/Library/Application Support/Over The Shoulder Coder/practice/`. They group delivered prompts, actual speech/screen context, assistant responses, timing and output-pane snapshots by question. The snapshots show OTSC's own panes, not screenshots of the desktop. Automatic snapshots follow the local session-storage setting; Mark issue and Open review explicitly save the current view. Full response text is separate from what was visible. Timing distinguishes first readable content, first shown content and completion; no automatic grading score or extra reviewer model is used.
 
 ## Configure once, then work
 
-Settings lets you choose separate quick and deep models: Codex CLI, OpenAI, Google Gemini, Anthropic, Groq, or an OpenAI-compatible endpoint. Say and Code & Answers default to **GPT-6 Astra, low reasoning, Fast processing**, with a **GPT-6.1 Terra low/Fast draft running alongside each request** through the existing Codex sign-in. Terra streams first; the configured preferred response replaces it at its first readable content. Each category keeps one final history entry, and held views stay held. Turn off **Stream Terra 6.1 low/Fast alongside Say and Code & Answers** to use only the configured models. The **Codex Fast** checkbox controls the preferred model's processing speed separately from its reasoning effort; the Terra draft always uses low/Fast. Saved Codex Spark quick-reply settings migrate to the current quick default; other saved model choices remain editable. API keys are saved in macOS Keychain; a blank key field preserves an existing key. Standard provider environment variables are also supported.
+Say and Code & Answers each stream one answer using **GPT-6.2 Sol, medium reasoning, Fast processing** through Codex sign-in. Select the model, reasoning effort and processing tier independently in Settings. The Codex tier selector offers Standard, Fast and Ultrafast. You can also choose OpenAI, Google Gemini, Anthropic, Groq or a compatible endpoint. API keys are saved in macOS Keychain. Leave the key field blank to keep a saved key, or use the provider's environment variable.
 
 For Claude through DeepInfra, select **compatible**, enter `https://api.deepinfra.com/v1/openai` and the full model name, such as `anthropic/claude-opus-5-5`. Save the DeepInfra key in that role's API-key field, or supply it as `OTSC_COMPATIBLE_API_KEY` when launching. This adapter supports structured output, task conversation reuse and cache preparation. Cache hits are verified through provider usage metadata.
 
-Continuous screen reading uses **GPT-6 Astra, low reasoning, Fast processing**, at full screenshot resolution. A separate Astra low/Fast worker maintains accumulated context and the observed workspace. These workers use the existing Codex sign-in; the `ocr` and `context_builder` preferences are saved separately from the answer models.
+Continuous screen reading uses **GPT-6.2 Sol, medium reasoning, Fast processing**, at full screenshot resolution. A separate Sol worker maintains accumulated context and the observed workspace. These workers use the existing Codex sign-in; the `ocr` and `context_builder` preferences are saved separately from the answer models.
 
-The **captured-context filter** is on by default. Jev checks new OCR and transcribed speech for restrictions on AI or outside assistance, including quoted, background and ambiguous wording. A flagged capture goes to **GPT-5.6 Sol, no reasoning, Fast** once, which identifies exact clauses to delete while retaining surrounding requirements. `JEV_API_KEY` in the launch environment is used automatically and takes precedence over a saved key. If it is absent, the app uses the **Jev API key** saved through Settings in macOS Keychain. Launch `python ots.py` from the terminal where the variable is exported; an already-running app cannot inherit later environment changes. Sol uses the existing Codex sign-in. A blank key field preserves a saved key. Settings includes **Filter captured restrictions on AI and outside assistance** to turn this behavior on or off. The model is configurable as `capture_filter_model` in local settings.
+The **captured-context filter** is on by default. Jev checks new OCR and transcribed speech for restrictions on AI or outside assistance, including quoted, background and ambiguous wording. A flagged capture goes to **GPT-6.2 Sol, medium reasoning, Fast** once, which identifies exact clauses to delete while retaining surrounding requirements. `JEV_API_KEY` in the launch environment is used automatically and takes precedence over a saved key. If it is absent, the app uses the **Jev API key** saved through Settings in macOS Keychain. Launch `python ots.py` from the terminal where the variable is exported; an already-running app cannot inherit later environment changes. Sol uses the existing Codex sign-in. A blank key field preserves a saved key. Settings includes **Filter captured restrictions on AI and outside assistance** to turn this behavior on or off. The model is configurable as `capture_filter_model` in local settings.
 
 Screen and audio filtering run independently of OCR, transcription and answers. Text enters context only after checking; failures withhold new captured text and keep existing assistance available. Help now waits for its flushed speech to finish filtering; speech arriving afterward does not extend that wait. If continuous screen filtering falls behind, the next waiting automatic frame is replaced with the latest one; active work, explicit captures and restored observations are preserved. The filter covers OCR metadata as well as visible text. Original screenshots are withheld from answer models while it is enabled, so they cannot reintroduce removed text; OCR still receives the image. Typed task instructions and settings remain separate. Older saved sessions rebuild derived memory from checked observations while preserving their displayed output history.
 
@@ -95,7 +118,7 @@ Each deep call first reviews the task plan, then produces the named outputs in t
 Quick and deep follow-ups independently check whether another answer is warranted at all. A quick reply can address new evidence while an older deep answer is still running. Repeated OCR, inconsequential conversation, and changes to the context builder's wording keep the current output and do not add history entries. New questions, changed requirements, relevant code/errors, or meaningful task progress can release a new quick/deep response. **Help now** always bypasses this gate. The latest decision is visible under **Debug → Context**; see [automatic refresh checks](docs/automatic-refresh.md).
 
 1. Let the captured work establish the task, or open **Task…** to describe it and add typed context as yourself, another person, an uncertain speaker, or a screen/code excerpt. The task editor is collapsed by default.
-2. **Capture now** reads one screen with Astra. **Help now** (Cmd-Return) finishes the current speech chunk and asks from the latest available context while a fresh screen reading runs. If there is no context yet, it waits for that first reading. **Start following** continuously checks the selected screen alongside audio capture and transcription. Changed pixels go through Astra OCR; byte-identical frames with an accepted reading skip OCR and are checked again after half a second. Explicit Capture now and Help now request a fresh reading.
+2. **Capture now** reads one screen with the configured screen-reading model. **Help now** (Cmd-Return) finishes the current speech chunk and asks from the latest available context while a fresh screen reading runs. If there is no context yet, it waits for that first reading. **Start following** continuously checks the selected screen alongside audio capture and transcription. Changed pixels go through Astra OCR; byte-identical frames with an accepted reading skip OCR and are checked again after half a second. Explicit Capture now and Help now request a fresh reading.
 3. Choose an output from the always-visible list: code, changes, instructions, images, suggested replies, or other task-defined sections. The selected type is highlighted. Red badges count available versions newer than that type's viewing position. **Copy clean** omits teaching notes; **Copy with comments** includes them. Images export as PNG, structured sections as JSON, and changes as diffs.
 4. **Older** and **Newer** browse only the selected type's history and keep the version held—even at the newest entry. **Latest** resumes that type and Say. Every type remembers its own position; changing an explanation does not advance code history. Selecting a type, Pin, and selecting output text hold the pane. Cmd-Shift-I toggles click-through for both output windows while keeping text and badges opaque; the Dock icon restores interaction.
 5. **Debug** reveals Plan, response details, raw Context, Observed files, and Events. Normal mode shows actionable content and relevant error notices. **Sharing: Off**, available inside Task… or Debug, is the default on every launch. The window stays visible during screenshots. Sharing On hides it for this app's screenshots with a 10 ms preparation delay, then restores it before OCR.
@@ -195,9 +218,7 @@ Diagrams remain first-class artifacts. A system-design request produces an image
 
 Say produces words for the user to speak aloud. Code & Answers independently supplies the annotated code, diff, or working answer; Visuals independently supplies the drawing. Existing outputs remain available while another category updates. Editor line numbers are separated from source code during OCR, and indentation changes count as meaningful changes.
 
-Say and Code & Answers each run a **Terra 6.1 low/Fast draft alongside their configured preferred model**, currently Astra low/Fast. Terra streams immediately; the first readable preferred content replaces that category's draft and continues streaming. Planning fields, reasoning and formatting-only prefixes do not trigger the switch. A held pane stays held; Latest resumes the current stream. If the preferred request fails before supplying text, the Terra answer remains available. After takeover, an interruption preserves the received preferred draft. Only the final selected answer becomes a normal history entry.
-
-**Settings → Stream Terra 6.1 low/Fast alongside Say and Code & Answers** controls this behavior. It uses two requests per enabled answer category, with separate transport conversations. The model, Reasoning and Codex Fast controls above configure the preferred branch; the Terra draft always uses Codex low/Fast. Turning the option off uses only the configured model. Capture, context building and visual generation retain their own scheduling.
+Say and Code & Answers run concurrently. Each pane streams a single answer and keeps its own history. A held pane keeps its place while new content arrives. Use Latest to return to its stream. Work plans and generates its output in one call by default.
 
 Each of the three categories has its own history, with up to 24 recent versions plus an older held version. Red badges count versions newer than its cursor; a never-opened type counts all its retained versions. Completed images add image versions without duplicating code history. Pending renders do not count as available versions. Debug Events retains the raw recent response timeline. Saved sessions preserve all per-type cursors and badges separately from the latest task context. See [output navigation](docs/output-navigation.md).
 
@@ -270,14 +291,14 @@ The [OCR source-mapping fix](docs/ocr-source-mapping.md) addresses that line-num
 
 An explicit live run is available with `.venv/bin/python tests/live_workflow.py`. It uses a staged code window, locally generated speech, the real local recognizer, and real Codex requests, then verifies the result in the AppKit window. It requires the local-ASR extra, cached speech weights, Codex sign-in, and screen-recording permission. It is not part of the ordinary offline test suite.
 
-`.venv/bin/python tests/live_continuous.py` runs a finite design-and-revision example through full-resolution Astra OCR, actual local speech transcription, the background context builder, and quick/deep answers. Its screen and speech are generated fixtures; it does not open capture hardware. The private report includes both diagrams, exact generation inputs/outputs, memory deltas, audio, and timings. See [continuous context and visual reading](docs/continuous-context.md).
+`.venv/bin/python tests/live_continuous.py` runs a finite design-and-revision example through full-resolution screen reading, actual local speech transcription, the background context builder, and quick/deep answers. Its screen and speech are generated fixtures; it does not open capture hardware. The private report includes both diagrams, exact generation inputs/outputs, memory deltas, audio, and timings. See [continuous context and visual reading](docs/continuous-context.md).
 
 If macOS has no active display, use `.venv/bin/python tests/live_workflow.py --rendered-screen`. This explicitly renders the owned code fixture into an image before running the real OCR, vision, speech-recognition, and model paths. Its report marks desktop capture as untested; it is not an acoustic hardware test.
 
 - [Current implementation and verification boundaries](docs/implementation.md)
 - [Evaluation findings, including disputed judgments](docs/evaluation-results.md)
 - [Recorded-input findings and review limits](docs/recorded-evaluation-findings.md)
-- [Astra medium: Standard/Fast comparison and current models](docs/astra-processing-comparison.md)
+- [Historical Astra medium Standard/Fast comparison](docs/astra-processing-comparison.md)
 - [Interactive walkthrough](docs/portfolio/index.html) and [technical case study](docs/portfolio/case-study.md)
 - [Information and action boundaries](docs/threat-model.md)
 - [Response contract](docs/assistance-contract.md)

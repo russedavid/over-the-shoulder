@@ -14,6 +14,7 @@ from otsc.output_browser import BrowserState
 from otsc.output_history import MAX_OUTPUTS, OutputSnapshot
 from otsc.practice import PracticeState
 from otsc.privacy import app_directory, atomic_private_write, redact
+from otsc.task_setup import TaskSetup
 from otsc.window_state import ViewCheckpoint
 
 MAX_CHECKPOINT_BYTES = 64_000_000
@@ -32,6 +33,8 @@ class ContextCheckpoint(Record):
     decisions: list[str] = Field(default_factory=list, max_length=20)
     context_items: list[ContextItem] = Field(default_factory=list, max_length=80)
     retained_sources: list[Observation] = Field(default_factory=list, max_length=1000)
+    unreviewed_sources: list[Observation] = Field(default_factory=list)
+    pending_memory_ids: list[str] = Field(default_factory=list)
     retired_files: dict[str, dict] = Field(default_factory=dict)
     previous_answer: str = Field(default="{}", max_length=300000)
     previous_artifacts: str | None = Field(default=None, max_length=300000)
@@ -56,6 +59,15 @@ class SessionDocument(Record):
     debug_mode: bool = False
     view: ViewCheckpoint | None = None
     practice: PracticeState | None = None
+    task_setup: TaskSetup | None = None
+
+    @field_validator("task_setup", mode="before")
+    @classmethod
+    def optional_task_setup(cls, value):
+        try:
+            return TaskSetup.from_saved(value) if value is not None else None
+        except (ValueError, TypeError):
+            return None
 
     @field_validator("practice", mode="before")
     @classmethod
@@ -71,6 +83,7 @@ def checkpoint(context, coordinator, *, displayed_artifacts=(), selected_id="", 
                output_browser=None, debug_mode=False):
     with context._lock:
         observations = [o.model_copy(update={"image_path": ""}, deep=True) for o in context.observations]
+        present = {**context.retained_sources, **{o.id: o for o in context.observations}}
         state = ContextCheckpoint(
             capture_filter_version=context.capture_filter_version,
             goal=context.goal,
@@ -84,6 +97,9 @@ def checkpoint(context, coordinator, *, displayed_artifacts=(), selected_id="", 
             decisions=list(context.decisions),
             context_items=list(context.context_items.values()),
             retained_sources=[o.model_copy(update={"image_path": ""}, deep=True) for o in context.retained_sources.values()],
+            unreviewed_sources=[o.model_copy(update={"image_path": ""}, deep=True)
+                                for _, o in (context.pending_memory or {}).values() if present.get(o.id) != o],
+            pending_memory_ids=list(context.pending_memory or {}),
             retired_files=context.retired_files,
             previous_answer=context.previous_answer,
             previous_artifacts=context.previous_artifacts,
@@ -155,7 +171,7 @@ def load_session(path, *, max_bytes=MAX_CHECKPOINT_BYTES):
     # Paths in an imported file are data, never permission to open a local image.
     browser_sources = [o for stream in document.output_browser.types.values() for version in stream.versions
                        for o in version.sources] if document.output_browser else []
-    for observation in [*document.context.observations, *document.context.retained_sources,
+    for observation in [*document.context.observations, *document.context.retained_sources, *document.context.unreviewed_sources,
                         *(o for output in document.outputs for o in output.sources), *browser_sources]:
         observation.image_path = ""
         observation.text = redact(observation.text)
@@ -190,6 +206,10 @@ def restore_context(document, *, authorized_project=""):
     context.task_revision = context.evidence_revision = 1
     context.context_items = {item.id: item.model_copy(deep=True) for item in saved.context_items}
     context.retained_sources = {o.id: o.model_copy(deep=True) for o in saved.retained_sources}
+    pending_ids = set(saved.pending_memory_ids)
+    context.pending_memory = {o.id: (0, o.model_copy(deep=True))
+                              for o in [*saved.retained_sources, *saved.observations, *saved.unreviewed_sources]
+                              if o.id in pending_ids}
     context.retired_files = dict(saved.retired_files)
     context.previous_answer = saved.previous_answer
     context.task_plan = saved.task_plan

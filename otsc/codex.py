@@ -13,7 +13,7 @@ from otsc.models import decode_json, response_schema
 from otsc.privacy import private_write, redact
 from otsc.prompts import SYSTEM, build_prompt
 from otsc.providers import latest_image
-from otsc.request_context import request_lane
+from otsc.request_context import BUDGETED_LANES, CONTEXT_GUIDANCE, Conversation, request_lane
 from otsc.telemetry import digest, record_progress
 from otsc.workspace import materialize_snapshot, verified_from_snapshot
 
@@ -71,14 +71,16 @@ def codex_command(executable, directory, schema, output, choice, *, fast_mode=No
         command += ["-c", "model_reasoning_effort=" + json.dumps(choice.reasoning)]
     command += ["--enable" if fast_mode else "--disable", "fast_mode"]
     if fast_mode:
-        command += ["-c", 'service_tier="fast"']
+        command += ["-c", "service_tier=" + json.dumps(choice.fast_tier)]
     return command
 
 
 class CodexProvider:
     def __init__(self, choice, *, fast_mode=None, transport_scope=""):
         self.choice = choice.model_copy(deep=True)
-        self.fast_mode = choice.fast_mode if fast_mode is None else fast_mode
+        if fast_mode is not None:
+            self.choice.fast_mode = fast_mode
+        self.fast_mode = self.choice.fast_mode
         self.transport_scope = transport_scope
         self.last_raw_response = None
         self.last_raw_text = ""
@@ -118,7 +120,7 @@ class CodexProvider:
 
             transport_lane = request_lane(lane, schema)
             result, self.last_raw_text = server_for(transport_lane, self.transport_scope).generate(
-                self.choice.model_copy(update={"fast_mode": self.fast_mode}), transport_lane, token, progress,
+                self.choice, transport_lane, token, progress,
                 schema=schema, system=system, prompt=prompt,
                 picture=latest_image(snapshot, self.choice.send_images),
                 snapshot=snapshot,
@@ -137,6 +139,18 @@ class CodexProvider:
             private_write(schema_path, json.dumps(schema))
             command = codex_command(executable, work, schema_path, output, self.choice, fast_mode=self.fast_mode)
             picture = latest_image(snapshot, self.choice.send_images)
+            if lane in BUDGETED_LANES:
+                packet = Conversation().prepare(snapshot, self.choice.model_copy(update={"reuse_context": False}),
+                                                lane, system, schema, prompt, picture=picture or False)
+                if hasattr(progress, "context_sources"):
+                    progress.context_sources(packet.source_ids)
+                if not packet.include_picture:
+                    picture = None
+                if packet.data is not None:
+                    system += CONTEXT_GUIDANCE
+                    prompt = "REFERENCE\n" + packet.reference + "\n\nCURRENT\n" + packet.current
+                else:
+                    prompt = packet.current
             if picture:
                 import base64
 
@@ -161,7 +175,7 @@ class CodexProvider:
                 provider="codex",
                 model=self.choice.model,
                 reasoning=self.choice.reasoning,
-                requested_service_tier="fast" if self.fast_mode else "standard",
+                requested_service_tier=self.choice.service_tier,
                 prompt_hash=digest(full_prompt),
                 schema_hash=digest(schema),
             )

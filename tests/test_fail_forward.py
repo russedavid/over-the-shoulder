@@ -27,6 +27,11 @@ class FailForwardTests(unittest.TestCase):
         return SimpleNamespace(choice=ModelChoice(), last_raw_text="", generate_json=Mock(return_value=response))
 
     def test_old_question_and_malformed_references_never_delay_say(self):
+        # The old question is still in the shared snapshot but outside Say's expanded text allowance.
+        for number in range(8):
+            self.context.add("speech", f"Subsequent discussion {number}. " + "detail " * 1200,
+                             "system", "other_people", at=990 + number)
+        self.snapshot = self.context.snapshot()
         for reference in (self.question.id, "stale-id", None, [], {"id": "wrong-shape"}):
             with self.subTest(reference=reference):
                 # Put text before bookkeeping, as a provider is permitted to do.

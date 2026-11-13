@@ -136,11 +136,13 @@ class CodexStreamingTests(unittest.TestCase):
         self.assertEqual(server.starts, 1)
         threads = [r["params"] for r in server.sent if r["method"] == "thread/start"]
         self.assertEqual(len(threads), 2)
+        self.assertTrue(all(r["serviceTier"] == "priority" and r["model"] == "gpt-6.2-sol" for r in threads))
         self.assertTrue(
             all(r["ephemeral"] and r["sandbox"] == "read-only" and r["approvalPolicy"] == "never" for r in threads)
         )
         self.assertEqual(sum(r["method"] == "thread/unsubscribe" for r in server.sent), 2)
         turns = [r["params"] for r in server.sent if r["method"] == "turn/start"]
+        self.assertTrue(all(r["serviceTierForTurn"] == "priority" and r["effort"] == "medium" for r in turns))
         self.assertNotEqual(turns[0]["threadId"], turns[1]["threadId"])
         self.assertTrue(all(r["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False} for r in turns))
 

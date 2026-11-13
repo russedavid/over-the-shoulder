@@ -67,7 +67,8 @@ from otsc.session_archive import SessionArchive
 from otsc.sessions import checkpoint, load_session, restore_context, save_session
 from otsc.settings import Credentials, Settings, load_settings, save_settings
 from otsc.task_details import TaskDetails
-from otsc.telemetry import Progress, TraceStore, digest
+from otsc.task_setup import GENERATION_FLAGS, MODEL_ROLES, TaskSetup, load_setups
+from otsc.telemetry import Progress, TraceStore, digest, release_manifest
 from otsc.window_state import ViewCheckpoint, capture_placement, restore_placement
 from otsc.workspace import read_project
 
@@ -135,6 +136,15 @@ class Controller(NSObject):
             self.settings = Settings()
             self.settings_error = "Settings could not be loaded: " + redact(str(error))[:240]
         self.credentials = Credentials()
+        self.task_setup = None
+        self.setup_catalog_errors = []
+        if self.settings.active_task_setup:
+            try:
+                self.task_setup = TaskSetup.from_saved(self.settings.active_task_setup).for_live()
+            except ValueError:
+                self.setup_catalog_errors.append("Saved task setup could not be restored; the task text is preserved.")
+        self.task_setups = load_setups(errors=self.setup_catalog_errors)
+        self.setup_product = release_manifest()
         self.session_archive = SessionArchive() if not self.demo and self.settings.local_session_memory else None
         self.context = ContextStore(observation_sink=self.store_observation)
         self.context.capture_filter_version = CAPTURE_FILTER_VERSION if self.settings.capture_filter_enabled else ""
@@ -157,11 +167,11 @@ class Controller(NSObject):
         self.delivery_diagnostics = deque(maxlen=100)
         self.code_render_error = ""
         self.type_buttons = {}
-        self.image_worker = ImageCoordinator(self.events, lambda: self.settings.image, self.credentials, trace=self.trace)
+        self.image_worker = ImageCoordinator(self.events, lambda: self.effective_settings().image, self.credentials, trace=self.trace)
         self.history_choices = []
         self.context_builder = ContextBuilder(self.context, lambda: self.get_provider("context_builder"), trace=self.trace)
         self.capture_filter = None if self.demo else CaptureFilter(
-            self.events, lambda: provider_for(self.settings.capture_filter_model, self.credentials), trace=self.trace)
+            self.events, lambda: provider_for(self.runtime_settings().capture_filter_model, self.credentials), trace=self.trace)
         self.filter_restore_backlog = deque()
         self.context_build_pending = False
         self.auto_help_pending = False
@@ -175,6 +185,7 @@ class Controller(NSObject):
         self.practice_log = None
         self.practice_window = None
         self.practice_pending = None
+        self.interviewer_token = None
         self.practice_last_click = -1.0
         self.say_window = None
         self.say_preview = None
@@ -219,6 +230,7 @@ class Controller(NSObject):
         self.smoke_step = 0
         self.smoke_started = time.monotonic()
         self.make_window()
+        self.refresh_setup_controls()
         self.say_window = SayWindow.alloc().initWithController_(self)
         self.set_say_window_visible(self.settings.say_window_visible)
         self.make_menu()
@@ -263,6 +275,12 @@ class Controller(NSObject):
                 self.practice_(None)
             except (ValueError, StopIteration, OSError) as error:
                 self.status.setStringValue_("Practice could not be opened: " + redact(str(error))[:200])
+        elif getattr(options, "setup", None) and not getattr(options, "recover_session", False):
+            try:
+                setup = next(s for s in self.task_setups if s.id == options.setup)
+                self.start_task_setup(setup)
+            except (ValueError, StopIteration) as error:
+                self.status.setStringValue_("Task setup could not be loaded: " + redact(str(error))[:200])
         self.configure_ui_watchdog()
         return self
 
@@ -328,12 +346,80 @@ class Controller(NSObject):
             self.recovery_storage_error = error
 
     @objc.python_method
+    def effective_settings(self):
+        setup = getattr(self, "task_setup", None)
+        return setup.apply(self.settings) if setup else self.settings
+
+    @objc.python_method
+    def runtime_settings(self):
+        settings = Controller.effective_settings(self)
+        practice = getattr(self, "practice", None)
+        return settings.practice_models() if practice and practice.active else settings
+
+    @objc.python_method
     def get_provider(self, lane, preparing=False):
         if self.demo:
             from otsc.parallel_assistance import CategoryDemoProvider
             return CategoryDemoProvider()
         from otsc.parallel_reasoning import category_provider
-        return category_provider(self.settings, self.credentials, lane, preparing=preparing)
+        return category_provider(Controller.runtime_settings(self), self.credentials, lane,
+                                 preparing=preparing, allow_parallel=False)
+
+    @objc.python_method
+    def refresh_setup_controls(self):
+        if not hasattr(self, "setup_selector"):
+            return
+        setup = getattr(self, "task_setup", None)
+        if setup:
+            titles = [s.title for s in self.task_setups]
+            if setup.title not in titles:
+                self.task_setups.append(setup.model_copy(deep=True))
+                self.setup_selector.addItemWithTitle_(setup.title)
+                titles.append(setup.title)
+            if setup.title in titles:
+                self.setup_selector.selectItemAtIndex_(titles.index(setup.title))
+            changes = setup.differences(self.context.goal, self.setup_product)
+            detail = ("Changed: " + ", ".join(changes)) if changes else (
+                "Verified setup loaded" if setup.verified_code_hash else "Recorded setup loaded" if setup.source_run else "Setup loaded")
+            self.setup_status.setStringValue_(detail)
+            self.setup_status.setToolTip_(detail + "\n" + (setup.context_hash or setup.title))
+            self.window.setTitle_("Over The Shoulder Coder · " + setup.title)
+        else:
+            self.setup_status.setStringValue_("Choose a setup for a new live task.")
+            self.window.setTitle_("Over The Shoulder Coder" + (" · Synthetic demo" if self.demo else ""))
+        if self.setup_catalog_errors:
+            self.setup_status.setToolTip_("Some local setups could not be loaded: " + "; ".join(self.setup_catalog_errors))
+        if getattr(self, "inspection_menu_item", None):
+            self.inspection_menu_item.setState_(int(self.effective_settings().inspection_enabled))
+
+    @objc.python_method
+    def start_task_setup(self, setup, *, new_task=True):
+        if new_task:
+            self.newTask_(None)
+            self.context.set_repo("")
+            self.settings.project_folder = ""
+        reset_provider_contexts()
+        reset_provider_failures()
+        self.task_setup = setup.for_live()
+        self.context.set_goal(setup.goal)
+        self.goal.setStringValue_(self.context.goal)
+        self.remember_task_setup()
+        self.refresh_setup_controls()
+        self.checkpoint_if_enabled(force=True)
+        self.status.setStringValue_(setup.title + " ready. Press Start following when ready.")
+
+    @objc.python_method
+    def remember_task_setup(self):
+        self.settings.active_task_setup = self.task_setup.model_dump(mode="json") if self.task_setup else None
+        self.settings.goal = self.context.goal
+        if not self.demo:
+            save_settings(self.settings)
+
+    def loadTaskSetup_(self, sender):
+        index = self.setup_selector.indexOfSelectedItem()
+        if 0 <= index < len(self.task_setups):
+            self.start_task_setup(self.task_setups[index])
+            self.relayout()
 
     @objc.python_method
     def make_window(self):
@@ -389,6 +475,10 @@ class Controller(NSObject):
         )
         self.goal.setTarget_(self)
         self.goal.setAction_("helpNow:")
+        self.setup_selector = popup(self.root, [s.title for s in self.task_setups])
+        self.setup_load = button(self.root, "Load new task", self, "loadTaskSetup:")
+        self.setup_load.setToolTip_("Load this setup as a new task, paused. The previous task stays saved when session storage is enabled.")
+        self.setup_status = label(self.root, "Choose a setup for a new live task.", size=12)
         self.source = popup(self.root, ["You", "Other person", "Uncertain speaker", "Screen / code"], "You")
         self.input_scroll, self.input = scroll_text(self.root, editable=True)
         self.add_button = button(self.root, "Add context", self, "addContext:")
@@ -579,7 +669,7 @@ class Controller(NSObject):
                 item.setState_(int(self.settings.local_session_memory))
                 self.memory_menu_item = item
             if action == "toggleInspection:":
-                item.setState_(int(self.settings.inspection_enabled))
+                item.setState_(int(self.effective_settings().inspection_enabled))
                 self.inspection_menu_item = item
             if action == "toggleSayWindow:":
                 item.setState_(int(self.settings.say_window_visible))
@@ -616,10 +706,15 @@ class Controller(NSObject):
             frame(self.controls[name], x, toolbar_y, width, 30)
             x += width + 4
         expanded = self.composer_open or self.debug_mode
-        for control in (self.goal, self.source, self.add_button, self.input_scroll, self.controls["project"], self.controls["sharing"]):
+        for control in (self.goal, self.source, self.add_button, self.input_scroll, self.controls["project"], self.controls["sharing"],
+                        self.setup_selector, self.setup_load, self.setup_status):
             control.setHidden_(not expanded)
         top = toolbar_y + 46
         if expanded:
+            frame(self.setup_selector, 14, top, min(330, w - 420), 28)
+            frame(self.setup_load, min(350, w - 390), top, 130, 28)
+            frame(self.setup_status, min(490, w - 250), top + 3, max(220, w - 510), 28)
+            top += 36
             frame(self.goal, 16, top, w - 250, 28)
             frame(self.controls["project"], w - 226, top, 100, 28)
             frame(self.controls["sharing"], w - 124, top, 110, 28)
@@ -681,6 +776,11 @@ class Controller(NSObject):
             self.capture_selector.dispose()
             self.capture_selector = None
         recovery_changed = settings.recover_stalls != self.settings.recover_stalls
+        if getattr(self, "task_setup", None):
+            self.task_setup = self.task_setup.with_settings(settings)
+            settings = settings.model_copy(update={
+                key: getattr(self.settings, key) for key in (*MODEL_ROLES, *GENERATION_FLAGS)
+            }, deep=True)
         self.settings = settings
         self.configure_session_storage()
         if recovery_changed and self.recovery_writer:
@@ -702,6 +802,9 @@ class Controller(NSObject):
         self.coordinator.hourly_limit = settings.hourly_requests
         self.coordinator.cancel()
         self.image_worker.cancel()
+        self.remember_task_setup()
+        self.refresh_setup_controls()
+        self.checkpoint_if_enabled(force=True)
         self.status.setStringValue_("Settings saved. Press Start following or Help now when ready.")
 
     def settings_(self, sender):
@@ -717,12 +820,13 @@ class Controller(NSObject):
         self.preferences.window.makeKeyAndOrderFront_(None)
 
     def helpNow_(self, sender):
-        if getattr(self, "practice_pending", None) and self.manual_help_pending:
+        if getattr(self, "interviewer_token", None) or (getattr(self, "practice_pending", None) and self.manual_help_pending):
             return
         reset_provider_failures()
         if getattr(self, "context_preparer", None):
             self.context_preparer.cancel()
         self.context.set_goal(str(self.goal.stringValue()))
+        self.refresh_setup_controls()
         self.flush_context()
         if not self.demo and not self.settings.configured:
             Controller.cancel_practice_prompt(self)
@@ -781,6 +885,7 @@ class Controller(NSObject):
         if not text:
             return
         self.context.set_goal(str(self.goal.stringValue()))
+        self.refresh_setup_controls()
         choice = str(self.source.titleOfSelectedItem())
         channel, speaker, kind = {
             "You": ("typed", "primary_user", "note"),
@@ -852,6 +957,7 @@ class Controller(NSObject):
             self.settings_(None)
             return
         self.context.set_goal(str(self.goal.stringValue()))
+        self.refresh_setup_controls()
         if not getattr(self, "context_preparer", None):
             self.context_preparer = ContextPreparer(lambda lane: self.get_provider(lane, preparing=True), self.trace)
         self.context_preparer.start(self.context.snapshot())
@@ -917,7 +1023,7 @@ class Controller(NSObject):
         generation = self.capture_generation
         identity = self.capture_id = uuid4().hex
         token = self.capture_token = Cancellation()
-        settings = self.settings.model_copy(deep=True)
+        settings = Controller.runtime_settings(self).model_copy(deep=True)
         root = self.context.repo_root
         goal = self.context.goal
         hide_for_capture = bool(settings.capture_screen and self.window_sharing and not self.overlay_hidden
@@ -929,7 +1035,8 @@ class Controller(NSObject):
             self.capture_hidden_for = identity
             self.window.orderOut_(None)
         if settings.capture_screen:
-            processing = " / ".join(value for value in (settings.ocr.reasoning, "Fast" if settings.ocr.fast_mode else "") if value)
+            from otsc.settings import CODEX_TIER_LABELS
+            processing = " / ".join(value for value in (settings.ocr.reasoning, CODEX_TIER_LABELS[settings.ocr.service_tier]) if value)
             model = settings.ocr.model + (f" ({processing})" if processing else "")
             self.status.setStringValue_(f"Reading the screen with {model}…")
         else:
@@ -1104,6 +1211,8 @@ class Controller(NSObject):
                     self.practice_log.model_event({"type": "started", "job": job}, current=True)
         if kind == "midi":
             self.midi_action(event["action"])
+        elif kind == "practice_interviewer_ready":
+            self.finish_interviewer_turn(event)
         elif kind == "practice_review_ready":
             if self.practice and self.practice.run_id == event["run_id"]:
                 self.refresh_practice("Review could not be saved: " + event["error"] if event.get("error") else "Practice review saved locally.")
@@ -2163,8 +2272,10 @@ class Controller(NSObject):
         state.session_ids.append(self.context.session_id)
         self.practice_log = PracticeLog(state, self.store_practice_record)
         self.practice_last_click = -1.0
-        self.context.set_goal("Help with the current prompt and observed workspace. "
-                              "Help with the current interviewer question and my actual observed code and responses.")
+        if deck.setup:
+            self.start_task_setup(deck.setup, new_task=False)
+        else:
+            self.context.set_goal(deck.task_goal())
         self.goal.setStringValue_(self.context.goal)
         self.practice_log.record("started", {"deck_id": deck.id, "title": deck.title})
         self.checkpoint_if_enabled(force=True)
@@ -2189,6 +2300,9 @@ class Controller(NSObject):
             self.queue_practice_prompt(card.kind, card_id=card_id)
 
     def practiceFinish_(self, sender):
+        if self.interviewer_token:
+            self.cancel_practice_prompt()
+            self.practice_last_click = -1
         self.queue_practice_prompt("closing")
 
     @objc.python_method
@@ -2213,6 +2327,9 @@ class Controller(NSObject):
 
     @objc.python_method
     def cancel_practice_prompt(self):
+        if getattr(self, "interviewer_token", None):
+            self.interviewer_token.cancel()
+            self.interviewer_token = None
         if getattr(self, "practice_pending", None):
             if getattr(self, "practice_log", None):
                 self.practice_log.record("pending_cancelled", {"prompt_id": self.practice_pending[0].prompt_id})
@@ -2221,9 +2338,13 @@ class Controller(NSObject):
     @objc.python_method
     def commit_practice_prompt(self):
         pending, session_id = self.practice_pending
-        self.practice_pending = None
         if not self.practice or not self.practice.active or session_id != self.context.session_id:
+            self.cancel_practice_prompt()
             return False
+        if self.practice.deck.interviewer and pending.kind == "question" and not pending.text:
+            self.start_interviewer_turn(pending)
+            return False
+        self.practice_pending = None
         # Flush earlier candidate speech before inserting the new conversational turn.
         at = max(self.context.clock(), max((o.at for o in self.context.observations), default=0))
         observation = self.context.add("note", pending.text, "typed", "other_people", at=at,
@@ -2255,8 +2376,60 @@ class Controller(NSObject):
         self.browser.resume_type(SAY)
         self.show_selected_output()
         self.checkpoint_if_enabled(force=True)
-        self.refresh_practice("Question sent. Speak, code and read at your own pace.")
+        self.refresh_practice("Partner turn ready. Respond when you’re ready." if self.practice.deck.interviewer
+                              else "Question sent. Speak, code and read at your own pace.")
         return True
+
+    @objc.python_method
+    def start_interviewer_turn(self, pending):
+        if self.interviewer_token:
+            return
+        if self.demo:
+            self.cancel_practice_prompt()
+            self.refresh_practice("Open Practice in the ordinary app to use the role-play partner.")
+            return
+        state = self.practice.model_copy(deep=True)
+        dialogue = state.interviewer_dialogue()
+        if dialogue and dialogue[-1]["speaker"] != "candidate":
+            self.cancel_practice_prompt()
+            self.refresh_practice("Speak your answer or add it as You, then press Next question.")
+            return
+        model = self.runtime_settings().deep.model_copy(update={"send_images": False})
+        if model.provider == "disabled":
+            self.cancel_practice_prompt()
+            self.refresh_practice("Select a text model for Code & Answers to run the role-play partner.")
+            return
+        token = self.interviewer_token = Cancellation()
+        provider = provider_for(model, self.credentials)
+        session_id = self.context.session_id
+        elapsed = max(0, pending.clicked_at - state.deliveries[0].at - state.interview_pause_seconds) if state.deliveries else 0
+        progress = Progress(lambda _: None, self.trace, lane="interviewer", session_id=session_id, request_id=pending.id)
+
+        def generate():
+            event = {"type": "practice_interviewer_ready", "token": token, "session_id": session_id}
+            try:
+                event["text"] = state.generate_question(provider, token, progress, elapsed_seconds=elapsed)
+            except Exception as error:
+                event["error"] = redact(str(error))[:240]
+            self.events.put(event)
+
+        self.refresh_practice()
+        threading.Thread(target=generate, name="otsc-practice-interviewer", daemon=True).start()
+
+    @objc.python_method
+    def finish_interviewer_turn(self, event):
+        if (event["token"] is not self.interviewer_token or not self.practice_pending
+                or event["session_id"] != self.context.session_id):
+            return
+        self.interviewer_token = None
+        if event.get("error") or not event.get("text"):
+            self.cancel_practice_prompt()
+            self.refresh_practice("Role-play partner could not respond. Press Next to retry. " + event.get("error", ""))
+            return
+        pending, session_id = self.practice_pending
+        self.practice_pending = pending.model_copy(update={"text": event["text"]}), session_id
+        if self.commit_practice_prompt():
+            self.coordinator.request(manual=True)
 
     def practiceMark_(self, sender):
         self.capture_practice_view("issue", explicit=True)
@@ -2374,6 +2547,7 @@ class Controller(NSObject):
         if self.practice_window:
             self.practice_window.remember()
         document.practice = self.practice.model_copy(deep=True) if self.practice else None
+        document.task_setup = self.task_setup.model_copy(deep=True) if self.task_setup else None
         return document
 
     def saveSession_(self, sender):
@@ -2454,7 +2628,17 @@ class Controller(NSObject):
         self.work_preview = self.held_work_preview = self.displayed_work_preview = None
         self.recovered_draft = None
         self.context = restore_context(document, authorized_project=authorized)
+        self.task_setup = document.task_setup.for_live() if document.task_setup else None
+        reset_provider_contexts()
         self.practice = document.practice.model_copy(deep=True) if document.practice else None
+        if self.practice and self.practice.active:
+            if not self.practice.deck.interviewer:
+                replacement = next((d for d in load_decks() if d.id == self.practice.deck.id and d.interviewer), None)
+                if replacement:
+                    self.practice.deck = self.practice.deck.model_copy(update={
+                        "interviewer": replacement.interviewer, "prompts": [], "cards": []})
+            if self.practice.deck.interviewer and self.practice.deliveries:
+                self.practice.interview_pause_seconds += max(0, time.time() - document.saved_at)
         self.practice_log = PracticeLog(self.practice, self.store_practice_record) if self.practice else None
         if self.practice:
             self.practice.session_ids.append(self.context.session_id)
@@ -2527,6 +2711,8 @@ class Controller(NSObject):
         self.restored_artifact_keys.update(digest(version.artifact.model_dump()) for stream in self.browser.state.types.values()
                                           for version in stream.versions if version.artifact)
         self.goal.setStringValue_(self.context.goal)
+        self.refresh_setup_controls()
+        self.remember_task_setup()
         self.controls["debug"].setState_(int(self.debug_mode))
         self.body.setSelectedRange_((0, 0))
         view = document.view
@@ -2582,13 +2768,19 @@ class Controller(NSObject):
         )
 
     def toggleInspection_(self, sender):
-        self.settings.inspection_enabled = not self.settings.inspection_enabled
-        self.inspection_menu_item.setState_(int(self.settings.inspection_enabled))
+        enabled = not self.effective_settings().inspection_enabled
+        if self.task_setup:
+            self.task_setup.inspection_enabled = enabled
+        else:
+            self.settings.inspection_enabled = enabled
+        self.inspection_menu_item.setState_(int(enabled))
+        self.remember_task_setup()
+        self.refresh_setup_controls()
         if not self.demo:
             save_settings(self.settings)
         self.status.setStringValue_(
             "Bounded context inspection enabled for deep responses."
-            if self.settings.inspection_enabled
+            if enabled
             else "Standard deep response path selected."
         )
 
@@ -2929,6 +3121,8 @@ class Controller(NSObject):
         self.filter_restore_backlog.clear()
         self.context.goal = ""
         self.context.clear()
+        self.task_setup = None
+        reset_provider_contexts()
         self.image_worker.cancel()
         self.visual_output = None
         self.goal.setStringValue_("")
@@ -2950,6 +3144,8 @@ class Controller(NSObject):
         self.browser.clear()
         self.set_say_window_visible(self.settings.say_window_visible)
         self.notice_text = ""
+        self.remember_task_setup()
+        self.refresh_setup_controls()
         self.update_navigation_controls()
         self.render_response()
 
@@ -2958,6 +3154,7 @@ class Controller(NSObject):
         self.checkpoint_if_enabled(force=True)
         self.pause()
         self.practice = self.practice_log = self.practice_pending = None
+        self.task_setup = None
         if self.practice_window:
             self.practice_window.note = self.practice_window.notice = ""
         self.refresh_practice()

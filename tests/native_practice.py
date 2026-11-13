@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(sys.argv[1]).resolve()
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -21,10 +21,11 @@ import objc
 from Foundation import NSDate, NSRunLoop
 
 from otsc.app import Controller
+from otsc.interviewer import InterviewBrief
 from otsc.models import Artifact, Assistance, ConversationResponse, NoAnswerUpdate
 from otsc.output_categories import SAY, WORK
 from otsc.parallel_assistance import CategoryCoordinator
-from otsc.practice import load_decks, practice_directory
+from otsc.practice import PracticeDeck, load_decks, practice_directory
 from otsc.privacy import private_write
 from otsc.sessions import load_session, save_session
 from otsc.telemetry import TraceStore
@@ -226,6 +227,47 @@ with objc.autorelease_pool():
         ui.newTask_(None)
         assert ui.practice is None
         checks.append("A new deck or ordinary task clears practice controls without corrupting the old checkpoint")
+
+        ui.demo = False
+        ui.settings.configured = True
+        ui.capture_context = Mock()
+        brief = InterviewBrief(situation="Support queue", facts=["Private reference for the practice partner only"])
+        adaptive = PracticeDeck(id="customer", title="Customer walkthrough", language="", interviewer=brief)
+        ui.start_practice(adaptive)
+        ui.practice_window.refresh()
+        assert ui.runtime_settings().deep.service_tier == "default"
+        ui.practice_window.standard_speed.performClick_(None)
+        assert ui.runtime_settings().deep.service_tier == "priority"
+        ui.practice_window.standard_speed.performClick_(None)
+        assert ui.runtime_settings().deep.service_tier == "default"
+        interviewer = Mock()
+        interviewer.generate_json.side_effect = [{"utterance":"What would you explore first?"},
+                                                 {"utterance":"Handling time matters most to us."}]
+        with patch("otsc.app.provider_for", return_value=interviewer) as factory:
+            ui.midi_action("view_context")
+            until(lambda: ui.practice.cursor == 1)
+            assert factory.call_args.args[0].service_tier == "default"
+            ui.practice_last_click = -1
+            ui.practiceNext_(None)
+            assert not ui.practice_pending and interviewer.generate_json.call_count == 1
+            ui.source.selectItemWithTitle_("You")
+            ui.input.setString_("Which outcome matters most to your team?")
+            ui.addContext_(None)
+            ui.practice_last_click = -1
+            ui.practiceNext_(None)
+            until(lambda: ui.practice.cursor == 2)
+            dialogue = json.loads(interviewer.generate_json.call_args.kwargs["prompt"])["dialogue"]
+            assert dialogue[-1] == {"speaker":"candidate", "text":"Which outcome matters most to your team?"}
+            assert ui.practice.current.text == "Handling time matters most to us."
+            assert brief.facts[0] not in str(ui.context.snapshot().prompt_context())
+            snapshot("adaptive-practice.png")
+            ui.restore_session(ui.make_checkpoint())
+            assert ui.practice.current.text == "Handling time matters most to us." and not ui.running
+            assert ui.practice.interviewer_dialogue()[:2] == dialogue
+            ui.practice_last_click = -1
+            ui.practiceFinish_(None)
+            assert not ui.practice.active and ui.runtime_settings().deep.service_tier == "priority"
+        checks.append("Adaptive M3 uses only delivered speech, restores the interview, and confines Standard speed to mock requests")
 
         report = {"passed": True, "checks": checks, "live_model_calls": 0, "audio_or_screen_captures": 0}
         private_write(ROOT / "report.json", json.dumps(report, indent=2))

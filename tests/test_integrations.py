@@ -193,8 +193,8 @@ class ProviderTests(unittest.TestCase):
             self.assertIn("--output-schema", command)
         self.assertEqual(standard[standard.index("fast_mode") - 1], "--disable")
         self.assertEqual(fast[fast.index("fast_mode") - 1], "--enable")
-        self.assertNotIn('service_tier="fast"', standard)
-        self.assertIn('service_tier="fast"', fast)
+        self.assertNotIn('service_tier="priority"', standard)
+        self.assertIn('service_tier="priority"', fast)
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -332,7 +332,8 @@ class SettingsAudioTests(unittest.TestCase):
             root = Path(temp)
             old = Settings(configured=True).model_dump()
             old["model_defaults_version"] = 1
-            old["deep"]["reasoning"] = "medium"
+            old["deep"].update(model="gpt-6-astra", reasoning="medium")
+            old["deep"].pop("fast_tier", None)
             del old["deep"]["fast_mode"]
             for update, expected in (({}, True), ({"fast_mode": False}, False), ({"model": "custom-model"}, False)):
                 with self.subTest(update=update):
@@ -357,7 +358,8 @@ class SettingsAudioTests(unittest.TestCase):
                 # An old application can write its in-memory settings on exit.
                 path.write_text(json.dumps(old))
                 upgraded = load_settings(root)
-                self.assertEqual((upgraded.deep.model, upgraded.deep.reasoning), ("gpt-6-astra", "medium"))
+                self.assertEqual((upgraded.deep.model, upgraded.deep.reasoning, upgraded.deep.service_tier),
+                                 ("gpt-6.2-sol", "medium", "priority"))
                 self.assertEqual(upgraded.quick.model_dump(), old["quick"])
                 self.assertEqual(upgraded.deep.send_images, old["deep"]["send_images"])
                 save_settings(upgraded, root)

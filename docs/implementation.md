@@ -1,5 +1,21 @@
 # Implementation status
 
+## November 17, 2026 — Conversational role-play practice
+
+A local deck can supply a private stakeholder or technical role-play brief. Each press of Next flushes the user's speech, then the role-play partner uses the delivered conversation to generate its next utterance. It runs on the configured Work model in a dedicated transport lane. Answer workers receive the spoken partner turns through the ordinary task context. Practice stores the conversation in its local checkpoint and resumes paused. The practice-only Standard processing setting applies to Codex text and vision roles.
+
+## November 17, 2026 — Single-stream model configuration
+
+Live and Practice stream one answer each for Say and Work. The current Codex default for all text and vision roles is GPT-6.2 Sol with medium reasoning and the Fast service tier. Settings persist the tier separately from reasoning. The app-server transport sends it on thread creation and each turn, including context preparation. Loading an old paired task for live use retires its duplicate generation. Earlier benchmark recordings retain their original settings.
+
+## November 17, 2026: saved setups for live tasks and practice
+
+The existing Task controls load named reference context and generation settings into the ordinary Controller. Setups share capture, context building, providers, parallel streaming, native rendering and history. They do not create a separate runtime. Loading a setup begins a new paused task; the previous session remains stored. Task-specific model edits preserve the user's default model choices. Checkpoints and recovery retain the selected setup.
+
+Private setup and practice catalogs extend the bundled general choices. A practice deck can embed the same setup used live, while its unsent practice prompts stay outside model context. Recorded benchmark imports preserve context and model configuration without importing answers or hidden future turns. Optional setup errors leave existing task text available.
+
+`evals.setup_verification` reconstructs requests through the current workers using recorded input snapshots and compares system text, schema, prompt, snapshot and model choices. It makes no inference calls and does not feed recorded responses into generation. This checks request equality; provider cache state, model output and latency can still vary. Setup fingerprints report later edits without withholding output.
+
 ## November 15, 2026: Terra draft alongside the preferred answer
 
 Say and Code & Answers again start two requests per category: GPT-6.1 Terra low/Fast supplies the immediate draft, while the configured preferred model remains GPT-6 Astra low/Fast by default. This is a model pairing, not a low/medium effort override. The configured preferred reasoning, processing and provider settings are preserved. The checkbox is enabled by default; turning it off uses one configured request per category.

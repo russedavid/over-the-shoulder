@@ -53,7 +53,7 @@ class Snapshot:
     previous_quick_answer: str = "{}"
     capture_filter_version: str = ""
 
-    def prompt_context(self) -> dict:
+    def observation_records(self) -> list[dict]:
         observations = []
         for o in self.observations:
             record = o.model_dump(exclude={"image_path"})
@@ -62,10 +62,13 @@ class Snapshot:
                 # eligible to corroborate literal observed file contents.
                 record["reading"].pop("visible_text", None)
             observations.append(record)
+        return observations
+
+    def prompt_context(self) -> dict:
         return {
             "goal": self.goal,
             "context_revision": self.revision,
-            "observations": observations,
+            "observations": self.observation_records(),
             "recent_window": {
                 "start": self.as_of - 300, "end": self.as_of,
                 "observation_ids": list(self.recent_observation_ids),
@@ -113,6 +116,8 @@ class ContextStore:
     context_updated_through: int = -1
     context_items: dict[str, ContextItem] = field(default_factory=dict)
     retained_sources: dict[str, Observation] = field(default_factory=dict)
+    # Only an attached memory worker keeps unacknowledged captures past the rolling window.
+    pending_memory: dict[str, tuple[int, Observation]] | None = field(default=None, repr=False)
     retired_files: dict[str, dict] = field(default_factory=dict)
     previous_answer: str = "{}"
     task_plan: str = "{}"
@@ -225,6 +230,8 @@ class ContextStore:
             self.observations = self.observations[-1000:]
             if not duplicate_screen:
                 self.changed(task=(channel == "typed" or interrupting) if task_edit is None else task_edit)
+                if self.pending_memory is not None:
+                    self.pending_memory[observation.id] = (self.evidence_revision, observation)
             return observation
 
     def refresh_screen(self, image_path, at):
@@ -306,7 +313,8 @@ class ContextStore:
             records = {o.id: o for o in [*self.retained_sources.values(), *persistent, *recent]}
             selected, omitted, budget = [], [], 800000
             # Prioritize the entire five-minute stream over older retained sources.
-            ordered = [*recent, *persistent, *self.retained_sources.values()]
+            newest = {o.channel: o for o in sorted([*recent, *persistent], key=lambda o: o.at)}
+            ordered = [*newest.values(), *reversed(recent), *reversed(persistent), *self.retained_sources.values()]
             seen = set()
             for observation in ordered:
                 if observation.id in seen:
@@ -365,6 +373,8 @@ class ContextStore:
             self.restored = False
             self.context_items.clear()
             self.retained_sources.clear()
+            if self.pending_memory is not None:
+                self.pending_memory.clear()
             self.retired_files.clear()
             self.memory_revision = 0
             self.context_updated_through = -1

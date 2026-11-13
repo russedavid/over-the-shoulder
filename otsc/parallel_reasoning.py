@@ -1,4 +1,4 @@
-"""Stream a Terra draft while the configured preferred answer runs alongside it."""
+"""Build each output's provider and support replay of historical paired runs."""
 
 import json
 import queue
@@ -178,8 +178,8 @@ class ParallelReasoningProvider:
             # Providers receive cancellation and close their own blocked transport.
 
 
-def category_provider(settings, credentials, lane, *, preparing=False):
-    """Pair Terra low/Fast with the configured model, or use that model alone."""
+def category_provider(settings, credentials, lane, *, preparing=False, fast_model=None, allow_parallel=True):
+    """Create the category's provider. Archived benchmarks can replay paired profiles."""
     from otsc.parallel_assistance import VisualProvider, WorkJSONProvider, WorkProvider
     from otsc.planning import CombinedTaskProvider, TaskPlanningProvider
     from otsc.preparation import PreparationProvider
@@ -191,7 +191,7 @@ def category_provider(settings, credentials, lane, *, preparing=False):
         if settings.capture_filter_enabled:
             choice.send_images = False
         if level == "fast":
-            choice = choice.model_copy(update=FAST_MODEL)
+            choice = choice.model_copy(update={"fast_tier": "priority", **(FAST_MODEL if fast_model is None else fast_model)})
         provider = provider_for(choice, credentials, transport_scope=level)
         if preparing and hasattr(provider, "generate_json"):
             provider = PreparationProvider(provider)
@@ -205,7 +205,7 @@ def category_provider(settings, credentials, lane, *, preparing=False):
             else:
                 choice = settings.planner.model_copy(deep=True)
                 if level == "fast":
-                    choice = choice.model_copy(update=FAST_MODEL)
+                    choice = choice.model_copy(update={"fast_tier": "priority", **(FAST_MODEL if fast_model is None else fast_model)})
                 planner = provider_for(choice, credentials, transport_scope=level)
                 if preparing and hasattr(planner, "generate_json"):
                     planner = PreparationProvider(planner)
@@ -216,7 +216,7 @@ def category_provider(settings, credentials, lane, *, preparing=False):
             return WorkProvider(provider)
         return provider
 
-    if (lane in {"quick", "deep"} and settings.parallel_reasoning
+    if (allow_parallel and lane in {"quick", "deep"} and settings.parallel_reasoning
             and getattr(settings, lane).provider != "disabled"):
         return ParallelReasoningProvider(build("fast"), build("preferred"), preparing=preparing)
     return build()

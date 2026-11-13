@@ -6,17 +6,38 @@ import unittest
 from pathlib import Path
 
 from otsc.codex import codex_command
-from otsc.settings import Settings, load_settings, save_settings
+from otsc.settings import CODEX_ROLES, Settings, load_settings, save_settings
 
 
 class QuickModelMigrationTests(unittest.TestCase):
-    def test_default_reaches_codex_with_low_reasoning_and_fast_processing(self):
+    def test_version_five_changes_only_exact_high_ultrafast_selections_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            saved = Settings().model_dump()
+            saved["model_defaults_version"] = 5
+            for role in CODEX_ROLES:
+                saved[role].update(reasoning="high", fast_mode=True, fast_tier="ultrafast")
+            saved["quick"].update(fast_tier="priority")
+            saved["ocr"].update(reasoning="medium")
+            (root / "settings.json").write_text(json.dumps(saved))
+            current = load_settings(root)
+            self.assertEqual((current.quick.reasoning, current.quick.service_tier), ("high", "priority"))
+            self.assertEqual((current.ocr.reasoning, current.ocr.service_tier), ("medium", "ultrafast"))
+            for role in ("deep", "planner", "context_builder", "capture_filter_model"):
+                choice = getattr(current, role)
+                self.assertEqual((choice.reasoning, choice.service_tier), ("medium", "priority"))
+                self.assertEqual(choice.max_tokens, saved[role]["max_tokens"])
+            current.deep.reasoning, current.deep.fast_tier = "high", "ultrafast"
+            save_settings(current, root)
+            self.assertEqual(load_settings(root).deep, current.deep)
+
+    def test_default_reaches_codex_with_medium_reasoning_and_fast_processing(self):
         with tempfile.TemporaryDirectory() as temp:
             quick = load_settings(Path(temp)).quick
         command = codex_command("codex", Path("/tmp/work"), Path("/tmp/schema"), Path("/tmp/out"), quick)
-        self.assertEqual(command[command.index("--model") + 1], "gpt-6-astra")
-        self.assertIn('model_reasoning_effort="low"', command)
-        self.assertIn('service_tier="fast"', command)
+        self.assertEqual(command[command.index("--model") + 1], "gpt-6.2-sol")
+        self.assertIn('model_reasoning_effort="medium"', command)
+        self.assertIn('service_tier="priority"', command)
 
     def test_spark_migrates_including_old_app_saves_without_changing_other_settings(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -32,9 +53,9 @@ class QuickModelMigrationTests(unittest.TestCase):
                     for _ in range(2):
                         (root / "settings.json").write_text(json.dumps(old))
                         migrated = load_settings(root)
-                        self.assertEqual(migrated.model_defaults_version, 4)
-                        self.assertEqual(migrated.quick.model, "gpt-6-astra")
-                        self.assertEqual(migrated.quick.reasoning, "low")
+                        self.assertEqual(migrated.model_defaults_version, 6)
+                        self.assertEqual(migrated.quick.model, "gpt-6.2-sol")
+                        self.assertEqual(migrated.quick.reasoning, "medium")
                         self.assertTrue(migrated.quick.fast_mode)
                         self.assertEqual(migrated.quick.max_tokens, 2400)
                         for key, value in old.items():

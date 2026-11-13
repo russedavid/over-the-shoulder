@@ -284,7 +284,7 @@ class ParallelReasoningTests(unittest.TestCase):
         )
         self.assertEqual(settings.quick.reasoning, "high")
 
-    def test_default_pairing_and_preparation_use_terra_low_and_astra_low(self):
+    def test_answer_and_preparation_each_use_one_sol_medium_fast_request(self):
         class Base:
             def __init__(self, choice):
                 self.choice = choice
@@ -298,14 +298,13 @@ class ParallelReasoningTests(unittest.TestCase):
                     created = []
 
                     def make(choice, credentials, *, transport_scope=""):
-                        created.append((choice.model, choice.reasoning, choice.fast_mode, transport_scope))
+                        created.append((choice.model, choice.reasoning, choice.service_tier, transport_scope))
                         return Base(choice)
 
                     with patch("otsc.providers.provider_for", side_effect=make):
                         provider = category_provider(Settings(), None, lane, preparing=preparing)
-                    self.assertIsInstance(provider, ParallelReasoningProvider)
-                    self.assertEqual(created, [("gpt-6.1-terra", "low", True, "fast"),
-                                               ("gpt-6-astra", "low", True, "preferred")])
+                    self.assertNotIsInstance(provider, ParallelReasoningProvider)
+                    self.assertEqual(created, [("gpt-6.2-sol", "medium", "priority", "")])
 
     def test_disabled_parallel_mode_and_visuals_make_one_configured_request(self):
         for lane, enabled in (("quick", False), ("deep", False), ("visual", True)):
@@ -315,10 +314,10 @@ class ParallelReasoningTests(unittest.TestCase):
                 self.assertNotIsInstance(provider, ParallelReasoningProvider)
                 self.assertEqual(factory.call_count, 1)
                 self.assertEqual(factory.call_args.kwargs["transport_scope"], "")
-                self.assertEqual(factory.call_args.args[0].model, "gpt-6-astra")
+                self.assertEqual(factory.call_args.args[0].model, "gpt-6.2-sol")
 
     def test_fast_codex_choice_does_not_inherit_a_custom_api_endpoint(self):
-        settings = Settings(quick=ModelChoice(provider="compatible", model="custom-api",
+        settings = Settings(parallel_reasoning=True, quick=ModelChoice(provider="compatible", model="custom-api",
                                              base_url="https://example.com/v1", reasoning="high"))
         with patch("otsc.providers.provider_for", return_value=object()) as factory:
             category_provider(settings, None, "quick")

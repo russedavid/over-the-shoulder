@@ -109,21 +109,41 @@ class QuickProvider:
                         and context["goal"].startswith(item["text"])]
         context["goal_sources"] = [{"id": item["id"], "field": "goal", "prefix_characters": len(item["text"])}
                                    for item in goal_sources]
-        # Keep the task, decisions and answer history. Only the recent observation
-        # payload is bounded; never silently omit the newest oversized observation.
-        observations, budget = [], 12000
-        for item in reversed(context["observations"][-12:]):
+        sources = context["observations"]
+        if self.verbal_only:
+            # Preserve a question across bursts of OCR; prefer both sides of the conversation.
+            recent = set(snapshot.recent_observation_ids)
+            screens = {o["id"] for o in [o for o in sources if o["kind"] == "screen"][-3:]}
+            latest = {}
+            for o in sources:
+                if o["kind"] in {"speech", "note"}:
+                    latest[o["speaker"]] = o["id"]
+            eligible = [o for o in sources if o["kind"] != "task" and (o["kind"] != "screen" or o["id"] in screens)]
+            priority = sorted(reversed(eligible), key=lambda o: (o["id"] in latest.values(), o["id"] in recent),
+                              reverse=True)
+            budget = 48_000
+        else:
+            priority, budget = reversed(sources[-12:]), 12_000
+        selected = {}
+        for item in priority:
             if budget <= 0:
                 break
             item = dict(item)
             text = item["text"]
-            if len(text) > budget:
-                half = max(1, budget // 2)
-                item["text"] = text[:half] + "\n[Middle omitted; incomplete excerpt]\n" + text[-half:]
+            room = min(budget, 12_000) if self.verbal_only else budget
+            if len(text) > room:
+                marker = "\n[Middle omitted; incomplete excerpt]\n"
+                if room <= len(marker) + 1:
+                    continue
+                head = (room - len(marker)) // 2
+                tail = room - len(marker) - head
+                item["text"] = text[:head] + marker + text[-tail:]
             budget -= len(item["text"])
             item.pop("reading", None)
-            observations.append(item)
-        context["observations"] = list(reversed(observations))
+            selected[item["id"]] = item
+        observations = [selected[o["id"]] for o in sources if o["id"] in selected]
+        context["observations"] = observations
+        context["recent_window"]["observation_ids"] = [i for i in snapshot.recent_observation_ids if i in selected]
         excluded = ("observed_workspace", "inspection_results")
         if not self.verbal_only:
             excluded += ("previous_artifacts", "task_plan")
