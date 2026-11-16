@@ -120,17 +120,29 @@ def make_request(choice, prompt, key, image_data=None, *, lane="deep", schema=No
         return root + "/responses", headers, body
     if provider == "gemini":
         headers["x-goog-api-key"] = key
-        parts = [{"text": message["content"]} for message in messages]
+        contents = []
+        for message in messages:
+            role = "model" if message.get("role") == "assistant" else "user"
+            if contents and contents[-1]["role"] == role:
+                contents[-1]["parts"].append({"text": message["content"]})
+            else:
+                contents.append({"role": role, "parts": [{"text": message["content"]}]})
         if image_data:
-            parts.append({"inline_data": {"mime_type": "image/png", "data": image_data}})
+            contents[-1]["parts"].append({"inline_data": {"mime_type": "image/png", "data": image_data}})
+        generation_config = {
+            "maxOutputTokens": choice.max_tokens,
+            "responseMimeType": "application/json",
+            "responseJsonSchema": native_schema(schema),
+        }
+        level = choice.reasoning.strip().lower()
+        if level in {"minimal", "low", "medium", "high"}:
+            generation_config["thinkingConfig"] = {"thinkingLevel": level.upper()}
+        elif level in {"none", "off"}:
+            generation_config["thinkingConfig"] = {"thinkingBudget": 0}
         body = {
             "systemInstruction": {"parts": [{"text": system}]},
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
-                "maxOutputTokens": choice.max_tokens,
-                "responseMimeType": "application/json",
-                "responseJsonSchema": schema,
-            },
+            "contents": contents,
+            "generationConfig": generation_config,
         }
         model = quote(choice.model.removeprefix("models/"), safe="")
         return root + f"/models/{model}:streamGenerateContent?alt=sse", headers, body

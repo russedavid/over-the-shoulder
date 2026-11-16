@@ -90,7 +90,7 @@ with objc.autorelease_pool():
                     if setup.fast_model:
                         assert provider.providers['fast'].choice.model == setup.fast_model.model
                 else:
-                    role = 'deep' if lane == 'visual' else lane
+                    role = 'planner' if lane == 'visual' and ui.effective_settings().combined_deep else ('deep' if lane == 'visual' else lane)
                     assert provider.choice.model == getattr(ui.effective_settings(), role).model
             assert ui.image_worker.choice().model == ui.effective_settings().image.model
         checks.append('All live generation workers and the image renderer use the selected task settings')

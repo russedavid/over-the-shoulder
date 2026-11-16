@@ -115,6 +115,7 @@ class DiffRenderingTests(unittest.TestCase):
             self.assertEqual((document.added, document.removed), counts)
             if before == "old":
                 self.assertIn("\\ No newline", patch)
+                self.assertFalse(any("\\ No newline" in row.text for row in document.rows))
         before = "".join(f"line {i}\n" for i in range(40))
         after = before.replace("line 1\n", "first edit\n").replace("line 35\n", "second edit\n")
         _, document = render_diff(before, after, path="a.txt")

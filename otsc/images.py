@@ -72,7 +72,8 @@ class ImageProvider:
             "Create a professional, readable image that fulfills this task's visual deliverable. "
             "Use a coherent layout and clear hierarchy, short legible labels, generous spacing, and intentional connections. "
             "Avoid overlaps, tangled arrows, decorative clutter, or text walls. Preserve all specified names, directions, "
-            "requirements and meaningful distinctions. Do not add an invented company logo or unrelated components.\n\n"
+            "requirements and meaningful distinctions. Render only components, labels, inputs, and evidence explicitly named "
+            "in the brief; do not invent extra data sources, company logos, unrelated components, or duplicate boxes for the same service.\n\n"
             + request["prompt"]
         )
         body = {"model": self.choice.model, "prompt": prompt, "size": "1536x1024", "quality": "high", "output_format": "png"}

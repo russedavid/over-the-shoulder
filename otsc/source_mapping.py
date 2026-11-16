@@ -17,19 +17,38 @@ def source_lines(block):
     if not re.fullmatch(r'[ \t]{1,4}|[ \t]*[|│][ \t]?', separator):
         raise ValueError('Unsupported gutter separator')
     pattern = re.compile(r'^[ \t]*([1-9][0-9]*)' + re.escape(separator) + r'(.*)$')
-    rows = [pattern.fullmatch(line) for line in lines]
+    trimmed = separator.rstrip(' \t')
+    blank_pattern = (
+        re.compile(r'^[ \t]*([1-9][0-9]*)' + re.escape(trimmed) + r'[ \t]*$')
+        if trimmed != separator else None
+    )
+    rows = []
+    for line in lines:
+        match = pattern.fullmatch(line)
+        if match is not None:
+            rows.append((int(match[1]), match[2]))
+        elif blank_pattern is not None:
+            blank = blank_pattern.fullmatch(line)
+            rows.append((int(blank[1]), '') if blank is not None else None)
+        else:
+            rows.append(None)
     if len(rows) < 2 or any(row is None for row in rows):
         raise ValueError('A numbered region needs at least two fully mapped lines')
-    numbers = [int(row[1]) for row in rows]
+    numbers = [row[0] for row in rows]
     if any(b != a + 1 for a, b in zip(numbers, numbers[1:])):
         raise ValueError('Gapped or relative line numbers cannot establish a contiguous excerpt')
     # No lstrip/dedent: whitespace after the exact separator belongs to source.
-    return [row[2] for row in rows], numbers[0]
+    return [row[1] for row in rows], numbers[0]
+
+
+UNNAMED_BUFFER_PATH = 'scratchpad'
 
 
 def region_span(block, visible_text):
     """Require a unique whole-line quote, not bytes assembled from panels."""
-    if not re.search(r'(?<![\w./\\-])' + re.escape(block.path) + r'(?![\w./\\-])', visible_text):
+    if block.path != UNNAMED_BUFFER_PATH and not re.search(
+        r'(?<![\w./\\-])' + re.escape(block.path) + r'(?![\w./\\-])', visible_text
+    ):
         raise ValueError('The region filename is not visible')
     whole, part = visible_text.splitlines(), block.raw_text.splitlines()
     matches = [i for i in range(len(whole) - len(part) + 1) if whole[i:i + len(part)] == part]

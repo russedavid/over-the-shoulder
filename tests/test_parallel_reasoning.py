@@ -316,6 +316,18 @@ class ParallelReasoningTests(unittest.TestCase):
                 self.assertEqual(factory.call_args.kwargs["transport_scope"], "")
                 self.assertEqual(factory.call_args.args[0].model, "gpt-6.2-sol")
 
+    def test_combined_deep_routes_visual_planning_to_planner_model_not_heavy_deep_model(self):
+        settings = Settings(
+            combined_deep=True,
+            deep=ModelChoice(provider="codex", model="gpt-6.2-astra", reasoning="xhigh", fast_mode=True),
+            planner=ModelChoice(provider="codex", model="gpt-6.2-sol", reasoning="medium", fast_mode=True),
+        )
+        with patch("otsc.providers.provider_for", return_value=object()) as factory:
+            category_provider(settings, None, "visual")
+        self.assertEqual(factory.call_count, 1)
+        chosen = factory.call_args.args[0]
+        self.assertEqual((chosen.model, chosen.reasoning), ("gpt-6.2-sol", "medium"))
+
     def test_fast_codex_choice_does_not_inherit_a_custom_api_endpoint(self):
         settings = Settings(parallel_reasoning=True, quick=ModelChoice(provider="compatible", model="custom-api",
                                              base_url="https://example.com/v1", reasoning="high"))

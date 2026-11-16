@@ -95,6 +95,24 @@ class SourceMappingTests(unittest.TestCase):
         self.assertEqual(len(value.code_blocks), 1)
         self.assertIn('11 |     500', source.text)
 
+    def test_trimmed_blank_gutter_lines_validate_while_nonempty_separator_stays_strict(self):
+        # Real OCR output routinely omits trailing spaces after the gutter on blank lines.
+        pipe_blank = reading(' 1 | from collections import deque\n 2 |\n 3 | class RateLimiter:', separator=' | ')
+        self.assertEqual(len(pipe_blank.code_blocks), 1)
+        _, source = source_scene(pipe_blank)
+        validate(source, fragment(source, 'from collections import deque\n\nclass RateLimiter:', first_line=1))
+
+        space_blank = reading('10  def f():\n11\n12      return 1', separator='  ')
+        self.assertEqual(len(space_blank.code_blocks), 1)
+        _, source2 = source_scene(space_blank)
+        validate(source2, fragment(source2, 'def f():\n\n    return 1', first_line=10))
+
+        # Non-empty lines missing the full separator or blank lines missing the pipe must still fail.
+        for bad, sep in [(' 1 | x = 1\n 2 |y = 2', ' | '), (' 1 | x = 1\n 2\n 3 | y = 2', ' | '),
+                         ('10  x = 1\n11 y = 2', '  ')]:
+            with self.subTest(bad=bad, sep=sep):
+                self.assertEqual(reading(bad, separator=sep).code_blocks, [])
+
     def test_unnumbered_code_has_no_invented_origin_and_keeps_literal_numbers(self):
         _, source = source_scene(reading('    123\n    return 4', separator=None))
         validate(source, fragment(source, '    123\n    return 4', first_line=None))
@@ -145,6 +163,53 @@ class SourceMappingTests(unittest.TestCase):
         self.assertIsNone(loaded.code_blocks)
         _, source = source_scene(loaded)
         validate(source, fragment(source, 'return 1', first_line=None))
+
+    def test_unsaved_editor_tab_and_unnamed_doc_scratchpad_support_inline_diffs(self):
+        # Unsaved VS Code buffer like Untitled-1 with problem prose above numbered code
+        raw_tab = '4  def two_sum(nums, target):\n5      left, right = 0, len(nu,s)'
+        tab_reading = ScreenReading(
+            visible_text=f'Active editor — Untitled-1\n1  Implement two-sum\n2\n{raw_tab}',
+            facts=[], inferred_task='', uncertainties=[], important_details=[],
+            code_blocks=[{'path': 'Untitled-1', 'raw_text': raw_tab, 'gutter_separator': '  '}],
+        )
+        self.assertEqual(len(tab_reading.code_blocks), 1)
+        ctx1, src1 = source_scene(tab_reading)
+        before1 = fragment(src1, 'def two_sum(nums, target):\n    left, right = 0, len(nu,s)', path='Untitled-1', first_line=4)
+        after1 = 'def two_sum(nums, target):\n    left, right = 0, len(nums) - 1'
+        delivered1 = prepare_response(
+            dict(task='Fix typo', summary='Fix len(nums)', conversation=[], open_questions=[],
+                 observed_files=[before1.model_dump()],
+                 artifacts=[dict(id='impl', kind='code', title='Fix line 5', content=after1, language='python',
+                                 path='Untitled-1', basis='observed_fragment', source_ids=[src1.id],
+                                 annotations=[dict(line=1, explanation='Signature.'), dict(line=2, explanation='Fix typo.')],
+                                 nodes=[], edges=[])]),
+            ctx1.snapshot(), 'deep', Cancellation(), lambda _: None,
+        )
+        self.assertEqual([a.kind for a in delivered1.artifacts], ['code', 'patch'])
+        self.assertEqual(delivered1.artifacts[1].diff_context.first_line, 4)
+
+        # Unnamed Google Doc / browser code without a filename uses path="scratchpad" and gutter_separator=None
+        raw_doc = 'def two_sum(nums, target):\n    return None'
+        doc_reading = ScreenReading(
+            visible_text=f'Google Docs\nImplement two-sum\n{raw_doc}',
+            facts=[], inferred_task='', uncertainties=[], important_details=[],
+            code_blocks=[{'path': 'scratchpad', 'raw_text': raw_doc, 'gutter_separator': None}],
+        )
+        self.assertEqual(len(doc_reading.code_blocks), 1)
+        ctx2, src2 = source_scene(doc_reading)
+        before2 = fragment(src2, raw_doc, path='scratchpad', first_line=None)
+        after2 = 'def two_sum(nums, target):\n    seen = {}\n    return None'
+        delivered2 = prepare_response(
+            dict(task='Track seen', summary='Add dict', conversation=[], open_questions=[],
+                 observed_files=[before2.model_dump()],
+                 artifacts=[dict(id='impl', kind='code', title='Add seen map', content=after2, language='python',
+                                 path='scratchpad', basis='observed_fragment', source_ids=[src2.id],
+                                 annotations=[dict(line=1, explanation='Sig.'), dict(line=2, explanation='Map.'), dict(line=3, explanation='Return.')],
+                                 nodes=[], edges=[])]),
+            ctx2.snapshot(), 'deep', Cancellation(), lambda _: None,
+        )
+        self.assertEqual([a.kind for a in delivered2.artifacts], ['code', 'patch'])
+        self.assertIsNone(delivered2.artifacts[1].diff_context.first_line)
 
 
 if __name__ == '__main__':

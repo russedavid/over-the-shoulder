@@ -123,6 +123,12 @@ class ProviderTests(unittest.TestCase):
                 self.assertIn("base64-image", json.dumps(body))
                 self.assertNotIn("fake-key", url)
                 self.assertNotIn("fake-key", json.dumps(body))
+        _, _, gemini_body = make_request(
+            ModelChoice(provider="gemini", model="gemini-4-neon", reasoning="high", base_url="https://example.test/v1"),
+            "context",
+            "fake-key",
+        )
+        self.assertEqual(gemini_body["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH"})
 
     def test_error_response_redacts_credentials_and_does_not_retry(self):
         calls = []

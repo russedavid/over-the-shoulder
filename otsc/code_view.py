@@ -80,15 +80,20 @@ class CodeTextView(A.NSTextView):
     @objc.python_method
     def draw_code_background(self, rect):
         overlay = bool(self.window() and self.window().ignoresMouseEvents())
-        (A.NSColor.clearColor() if overlay else color("fffdf9")).setFill()
+        inverted = bool(self.window() and getattr(self.window().contentView(), "inverted", False))
+        (A.NSColor.clearColor() if overlay else color("000000" if inverted else "fffdf9")).setFill()
         A.NSRectFillUsingOperation(rect, A.NSCompositingOperationCopy)
+        row_fills = ({"add": "10331c", "remove": "3b1416", "change": "3a2e08"} if inverted
+                     else {"add": "e6f3e8", "remove": "fbe8e7", "change": "fff0bd"})
+        markers = ({"add": "4ee07a", "remove": "ff6b6b", "change": "f2c94c", "indent": "b5aa96"} if inverted
+                   else {"add": "18703b", "remove": "aa3438", "change": "896500", "indent": "857a63"})
         for row, bounds in self.visible_row_rects():
             if row.kind in {"add", "remove", "change", "indent"}:
                 if not overlay and row.kind != "indent":
-                    color({"add": "e6f3e8", "remove": "fbe8e7", "change": "fff0bd"}[row.kind]).setFill()
+                    color(row_fills[row.kind]).setFill()
                     A.NSRectFill(NSMakeRect(0, bounds.origin.y, self.bounds().size.width, bounds.size.height))
                 # Keep an opaque, narrow change marker in transparent mode.
-                color({"add": "18703b", "remove": "aa3438", "change": "896500", "indent": "857a63"}[row.kind]).setFill()
+                color(markers[row.kind]).setFill()
                 A.NSRectFill(NSMakeRect(1, bounds.origin.y, 3, bounds.size.height))
 
     @objc.python_method
@@ -148,10 +153,13 @@ class CodeTextView(A.NSTextView):
 
     @objc.python_method
     def set_document(self, document, language, path):
-        signature = digest({"text": document.text, "rows": [vars(row) for row in document.rows], "language": language})
+        inverted = bool(self.window() and getattr(self.window().contentView(), "inverted", False))
+        signature = digest({"text": document.text, "rows": [vars(row) for row in document.rows],
+                            "language": language, "inverted": inverted})
         if getattr(self, "document_signature", None) == signature:
             return
         self.document_signature = signature
+        self.source_language = language
         self.row_geometry_key = None
         selection = self.selectedRange()
         scroll = self.enclosingScrollView()
@@ -181,22 +189,28 @@ class CodeTextView(A.NSTextView):
         paragraph.setDefaultTabInterval_(space * 4)
         paragraph.setTabStops_([])
         attrs = {A.NSFontAttributeName: font,
-                 A.NSForegroundColorAttributeName: color("30291f"), A.NSParagraphStyleAttributeName: paragraph}
+                 A.NSForegroundColorAttributeName: color("ffffff" if inverted else "30291f"), A.NSParagraphStyleAttributeName: paragraph}
         rendered = A.NSMutableAttributedString.alloc().initWithString_attributes_(text, attrs)
         if not document.diff:
             lexer = language_info(language, path)[2]
             if lexer:
+                c_cmt, c_kw, c_str, c_num, c_fn = (
+                    ("7ee09b", "e29eff", "ffb870", "7cc7ff", "66e3f0") if inverted
+                    else ("477356", "8d4d8d", "9d5528", "2b6592", "246778")
+                )
                 for start, token, value in lexer.get_tokens_unprocessed(text):
-                    tone = "477356" if token in Comment else "8d4d8d" if token in Keyword else "9d5528" if token in String else "2b6592" if token in Number else "246778" if token in Name.Function else None
+                    tone = c_cmt if token in Comment else c_kw if token in Keyword else c_str if token in String else c_num if token in Number else c_fn if token in Name.Function else None
                     if tone and value and 0 <= start < start + len(value) <= len(text):
                         rendered.addAttribute_value_range_(A.NSForegroundColorAttributeName, color(tone),
                                                            (offsets[start], offsets[start + len(value)] - offsets[start]))
         self.row_ranges = []
         position = 0
+        row_tones = ({"comment": "7ee09b", "hunk": "c8bfb2", "note": "e0d8cc", "add": "78f09c", "remove": "ff8585"} if inverted
+                     else {"comment": "477356", "hunk": "74634e", "note": "74634e", "add": "185d32", "remove": "9b3034"})
         for row in document.rows:
             start, end = offsets[position], offsets[position + len(row.text)]
             self.row_ranges.append((start, end - start))
-            tone = {"comment": "477356", "hunk": "74634e", "note": "74634e", "add": "185d32", "remove": "9b3034"}.get(row.kind)
+            tone = row_tones.get(row.kind)
             if tone and end > start:
                 rendered.addAttribute_value_range_(A.NSForegroundColorAttributeName, color(tone), (start, end - start))
             for begin, finish in row.emphasis:
@@ -250,7 +264,10 @@ class LineNumberRuler(A.NSRulerView):
         A.NSGraphicsContext.saveGraphicsState()
         try:
             A.NSBezierPath.bezierPathWithRect_(self.bounds()).addClip()
-            objc.super(LineNumberRuler, self).drawRect_(rect)
+            if self.window() and self.window().ignoresMouseEvents():
+                self.draw_numbers(rect)
+            else:
+                objc.super(LineNumberRuler, self).drawRect_(rect)
         finally:
             A.NSGraphicsContext.restoreGraphicsState()
 
@@ -265,7 +282,8 @@ class LineNumberRuler(A.NSRulerView):
     @objc.python_method
     def draw_numbers(self, rect):
         overlay = bool(self.window() and self.window().ignoresMouseEvents())
-        (A.NSColor.clearColor() if overlay else color("f3eee5")).setFill()
+        inverted = bool(self.window() and getattr(self.window().contentView(), "inverted", False))
+        (A.NSColor.clearColor() if overlay else color("111111" if inverted else "f3eee5")).setFill()
         A.NSRectFillUsingOperation(rect, A.NSCompositingOperationCopy)
         text = self.clientView()
         document = getattr(text, "code_document", None)
@@ -275,11 +293,13 @@ class LineNumberRuler(A.NSRulerView):
         paragraph = A.NSMutableParagraphStyle.alloc().init()
         paragraph.setAlignment_(A.NSTextAlignmentRight)
         font = A.NSFont.monospacedSystemFontOfSize_weight_(11, A.NSFontWeightRegular)
+        tones = ({"add": "5ee886", "remove": "ff7a7a", "change": "f2c94c", "default": "b8b8b8"} if inverted
+                 else {"add": "18703b", "remove": "aa3438", "change": "896500", "default": "776956"})
         for row, bounds in text.visible_row_rects():
             point = self.convertPoint_fromView_((0, bounds.origin.y), text)
             if point.y + bounds.size.height < 0 or point.y > self.bounds().size.height:
                 continue
-            tone = "18703b" if row.kind == "add" else "aa3438" if row.kind == "remove" else "896500" if row.kind == "change" else "776956"
+            tone = tones.get(row.kind, tones["default"])
             attrs = {A.NSFontAttributeName: font, A.NSForegroundColorAttributeName: color(tone), A.NSParagraphStyleAttributeName: paragraph}
             values = (row.old_line, row.new_line) if document.diff else (row.new_line if row.new_line is not None else row.old_line,)
             for index, number in enumerate(values):

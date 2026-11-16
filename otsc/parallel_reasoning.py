@@ -187,7 +187,8 @@ def category_provider(settings, credentials, lane, *, preparing=False, fast_mode
     from otsc.quick import QuickProvider
 
     def build(level=""):
-        choice = getattr(settings, "deep" if lane == "visual" else lane).model_copy(deep=True)
+        role = "planner" if lane == "visual" and settings.combined_deep else ("deep" if lane == "visual" else lane)
+        choice = getattr(settings, role).model_copy(deep=True)
         if settings.capture_filter_enabled:
             choice.send_images = False
         if level == "fast":

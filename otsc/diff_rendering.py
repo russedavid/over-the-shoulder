@@ -72,7 +72,7 @@ def parse_diff(text, *, path=None, first_line=1):
             in_hunk = True
             rows.append(CodeRow(line, "hunk"))
         elif line == "\\ No newline at end of file":
-            rows.append(CodeRow(line, "note"))
+            continue
         elif not in_hunk and line.startswith(("--- ", "+++ ")):
             headers.append(line)
         elif in_hunk and line.startswith(" "):
