@@ -317,24 +317,34 @@ class CodexServer:
                     if item.get("type") not in {"userMessage", "agentMessage", "reasoning", "plan", "contextCompaction"}:
                         raise RuntimeError("Unexpected Codex tool action was blocked")
                     if method == "item/completed" and item.get("type") == "agentMessage":
-                        text = item.get("text", text)
+                        new_text = item.get("text", text)
+                        text_changed = new_text != text
+                        text = new_text
+                    else:
+                        text_changed = False
                 elif method == "item/agentMessage/delta":
                     delta = params.get("delta", "")
                     if delta and not first_answer:
                         first_answer = True
                         record_progress(progress, "provider_first_answer", first_answer_ms=round((time.monotonic() - dispatched) * 1000),
                                         setup_ms=round((dispatched - started) * 1000), preparation=prepare_only)
+                    text_changed = bool(delta)
                     text += delta
                 elif method == "thread/tokenUsage/updated":
                     counters = params.get("tokenUsage", {})
                     usage = counters.get("last") or {}
                     if isinstance(counters.get("modelContextWindow"), int):
                         context_window = counters["modelContextWindow"]
+                    text_changed = False
                 elif method == "turn/completed":
                     ended = params["turn"]
                     if ended.get("status") != "completed":
                         raise RuntimeError("Codex turn did not complete: " + redact(str(ended.get("error") or ended.get("status")))[:500])
                     break
+                else:
+                    text_changed = False
+                if not text_changed:
+                    continue
                 oversized = len(text) > 200000
                 if oversized:
                     text = text[:200000]
@@ -355,7 +365,7 @@ class CodexServer:
             if prepare_only:
                 decision = result.get("decision", result)
                 inactive = decision.get("answer_needed") is False or result.get("needed") is False
-                if not inactive or result.get("outputs") or result.get("response") or result.get("visual"):
+                if not inactive or result.get("outputs") or result.get("response") or result.get("visual") or result.get("reply"):
                     raise RuntimeError("Context preparation returned an unexpected assistance proposal")
                 self.conversation.reference_sent = True
                 self.conversation.prepared = True
