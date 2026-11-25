@@ -2,7 +2,7 @@ MIDI channel 1. Bracketed numbers are MIDI note numbers.
 
 +-------------------+-----------------+-----------------+-----------------+-----------------+
 | KNOB              | Circle [38]     | Triangle [39]   | Square [40]     | X [41]          |
-| CCW 36: Older     | Help now        | Follow/pause    | Freeze/unfreeze | New task        |
+| CCW 36: Older     | Help now        | Follow/pause    | Invert Say      | Invert main     |
 | CW 37: Newer      |                 |                 |                 |                 |
 | Press: MIDI/keys  |                 |                 |                 |                 |
 +-------------------+-----------------+-----------------+-----------------+-----------------+
@@ -13,10 +13,10 @@ MIDI channel 1. Bracketed numbers are MIDI note numbers.
 | Say               | Half page up    | Move up         | Half page down  | Bigger          |
 +-------------------+-----------------+-----------------+-----------------+                 |
 | M3 [52]           | 4 [53]          | 5 [54]          | 6 [55]          |                 |
-| Context           | Move left       | Move down       | Move right      |                 |
+| Practice Next     | Move left       | Move down       | Move right      |                 |
 +-------------------+-----------------+-----------------+-----------------+-----------------+
 | M4 [56]           | 1 [57]          | 2 [58]          | 3 [59]          | Enter [60]      |
-| Observed files    | Copy clean      | Center window   | Capture now     | Latest / live   |
+| (unused)          | (unused)        | Center window   | (unused)        | Latest / live   |
 +-------------------+-----------------------------------+-----------------+                 |
 | M5 [61]           | 0 [62]                            | . [63]          |                 |
 | Capture frame     | Voice start/stop                  | Click-through   |                 |
@@ -25,8 +25,11 @@ MIDI channel 1. Bracketed numbers are MIDI note numbers.
 Knob turns browse only the selected type’s history. / and * switch types.
 Type selection and page navigation hold the current version.
 Enter resumes the latest version of the selected main category and Say, including the separate Say window.
-M3 sends Next question during an active practice session; otherwise it opens Context in Debug.
-M4 opens Observed files in Debug; M1/M2 return to actionable output.
+M3 sends Next question during an active practice session; unassigned outside practice.
+M1/M2 jump to Code & Answers / Say (and leave Debug if open via the UI). M4, 1, and 3 are unassigned.
+Circle [38] triggers Help now immediately (bypasses Calm-Auto settling to answer right away).
+Square [40] toggles Say window color inversion (dark/white-text vs. light/black-text) independently of the main window.
+X [41] toggles main-window color inversion (dark/white-text vs. normal) independently of the Say window.
 M5 shows/hides the capture frame and retains its capture area.
 8/4/5/6, +/-, and 2 (center) target the capture frame while visible;
 otherwise they target the output window. Movement/resize steps are 50 points.

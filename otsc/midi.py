@@ -11,8 +11,8 @@ NOTE_ACTIONS = {
     37: "newer_output",       # Knob clockwise; pressing it changes hardware mode
     38: "help",               # Circle
     39: "follow",             # Triangle
-    40: "pin",                # Square
-    41: "new_task",           # X
+    40: "invert_say_colors",  # Square
+    41: "invert_colors",      # X
     42: "view_artifact",      # M1
     43: "visibility",         # Num/Clear
     44: "previous_artifact",  # /
@@ -27,10 +27,7 @@ NOTE_ACTIONS = {
     53: "left",               # 4
     54: "down",               # 5
     55: "right",              # 6
-    56: "view_files",         # M4
-    57: "copy_clean",         # 1
     58: "center",             # 2
-    59: "capture",            # 3
     60: "latest_output",      # Enter
     61: "capture_window",     # M5
     62: "voice_question",     # 0

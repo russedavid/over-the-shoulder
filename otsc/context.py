@@ -22,6 +22,140 @@ def normalize_screen(text: str) -> str:
     )
 
 
+_OCR_SECTION_HEADER_RE = re.compile(
+    r"(?i)^#{1,6}\s+(?:document|editor|code\s+editor|"
+    r"page\s+header|meeting|call|upper|lower|main|left|center|right)\b.*$"
+)
+
+
+def normalize_screen_for_fingerprint(text: str, *, prose_reading: bool = False) -> str:
+    normalized = normalize_screen(text)
+    stripped_lines = [
+        line for line in normalized.splitlines()
+        if not _OCR_SECTION_HEADER_RE.match(line.lstrip())
+        and not re.match(r"^\[(?:The preceding|The following|Page header|Upper|Lower|Main|Google Docs)[^\]\n]{0,80}\]$", line.strip(), re.I)
+    ]
+    cleaned_normalized = "\n".join(stripped_lines) if stripped_lines else normalized
+    if not prose_reading or any(line.startswith((" ", "\t")) for line in cleaned_normalized.splitlines()):
+        return cleaned_normalized
+    # Non-code OCR often jitters Markdown heading prefixes or soft wraps on an unchanged document.
+    lines = []
+    for line in cleaned_normalized.splitlines():
+        cleaned = re.sub(r"^#{1,6}\s+", "", line)
+        cleaned = re.sub(r"^\[([^\]\n]{1,60})\]$", r"\1", cleaned)
+        cleaned = re.sub(r"^-{2,}\s*(.*?)\s*-{2,}$", r"\1", cleaned)
+        if cleaned:
+            lines.append(cleaned)
+    return " ".join(lines)
+
+
+_OCR_CHROME_RE = re.compile(
+    r"(?i)\b(?:google docs|document title|meeting header|call header|participant count|participant indicator|"
+    r"left participant tile|center participant tile|right participant tile|left tile|center tile|right tile|"
+    r"upper visible page|lower visible page|upper page|lower page|main visible page|main page|"
+    r"bottom toolbar|saving\.\.\.|editing|continued|continuation|partial|fragment)\b"
+)
+
+
+def _prose_words(text: str) -> list[str]:
+    cleaned = _OCR_CHROME_RE.sub(" ", normalize_screen_for_fingerprint(text, prose_reading=True))
+    return re.findall(r"[a-z0-9_+-]+", cleaned.casefold())
+
+
+_QUESTION_DIRECTIVE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"how\s+(?:would|do|did|can|could|should|might|will)\s+(?:you|we|this|it|they)"
+    r"|how'd\s+(?:you|we)"
+    r"|what\s+(?:are|is|would|do|if|kind|sort|about|else|happens)"
+    r"|what's\b"
+    r"|why\s+(?:would|do|not|is|did)"
+    r"|when\s+would"
+    r"|which\s+(?:one|model|approach|database|option|service)"
+    r"|where\s+would"
+    r"|can\s+you|could\s+you|would\s+you"
+    r"|do\s+you\s+(?:have|think|want|see)"
+    r"|any\s+questions"
+    r"|walk\s+(?:me|us)\s+through"
+    r"|talk\s+(?:me|us)\s+through"
+    r"|tell\s+(?:me|us)\s+(?:about|how|why)"
+    r"|explain\s+(?:how|why|your)"
+    r"|how\s+to\s+design"
+    r"|imagine\s+(?:you\s+are|(?:that\s+)?we\s+are\s+(?:designing|building|implementing))"
+    r"|write\s+a\s+(?:function|method|program|class|script|query|algorithm)"
+    r"|implement\s+(?:a|an|the)"
+    r"|given\s+(?:a|an|this|the)\s+(?:example|input|array|list|string|tree|graph|matrix|grid|map|dict|filesystem|file\s+system|table|stream|number|integer)"
+    r"|read\s+the\s+question"
+    r"|let's\s+(?:move\s+on|jump|switch|focus|skip|dive|talk\s+about|look\s+at|start\s+with|go\s+to)"
+    r"|(?:suppose|assume)\s+(?:that|we|you|they|there|traffic|latency|budget|legal|compliance|the)"
+    r"|actually,?\s+(?:assume|we\s+(?:can't|cannot|won't|don't|need|have\s+to)|legal|security|compliance|budget|our|they)"
+    r"|(?:won't|can't|cannot)\s+(?:allow|let|store|send|leave|use|support)"
+    r"|take\s+a\s+look"
+    r"|dropped\s+(?:by\s+)?\d+"
+    r")\b"
+)
+
+
+def has_question_or_directive(text: str) -> bool:
+    """True when text contains an actual question or prompt directive rather than pure background/notes."""
+    if not text or not text.strip():
+        return False
+    return "?" in text or bool(_QUESTION_DIRECTIVE_RE.search(text))
+
+
+def added_prose_text(previous_text: str, new_text: str) -> str:
+    """Return only the newly introduced prose lines compared to previous_text."""
+    if not previous_text:
+        return new_text
+    old_set = set(_prose_words(previous_text))
+    added_lines = []
+    for line in new_text.splitlines():
+        words = _prose_words(line)
+        if not words:
+            continue
+        new_in_line = [w for w in words if w not in old_set]
+        if new_in_line or ("?" in line and line.strip() not in previous_text):
+            added_lines.append(line)
+    return "\n".join(added_lines)
+
+
+def meaningful_prose_change(previous_text: str, new_text: str) -> bool:
+    """Detect genuinely new visible prose (e.g. a pasted prompt) while ignoring OCR chrome/wrap jitter."""
+    if not previous_text:
+        return bool(new_text.strip())
+    old_words = _prose_words(previous_text)
+    new_words = _prose_words(new_text)
+    if not new_words:
+        return False
+    old_set, new_set = set(old_words), set(new_words)
+    added = new_set - old_set
+    # Ignore cosmetic OCR drift or 1–4 words of casual note typing; fire on a new prompt, question, or major edit.
+    return len(added) >= 8 or (len(added) >= 4 and "?" in new_text and new_text.count("?") > previous_text.count("?"))
+
+
+def merged_recent_dialogue(observations, *, max_turns: int = 12, max_chars: int = 4000) -> list[dict]:
+    """Merge consecutive same-speaker speech/note chunks into readable turns so models track spoken architecture."""
+    merged = []
+    for obs in observations:
+        if obs.kind not in {"speech", "note"} or not obs.text.strip():
+            continue
+        if merged and merged[-1]["speaker"] == obs.speaker and obs.at - merged[-1]["_last_at"] <= 45:
+            merged[-1]["text"] += " " + obs.text.strip()
+            merged[-1]["_last_at"] = obs.at
+        else:
+            merged.append({"speaker": obs.speaker, "text": obs.text.strip(), "_last_at": obs.at})
+    trimmed = merged[-max_turns:]
+    out, budget = [], max_chars
+    for turn in reversed(trimmed):
+        text = turn["text"][:budget]
+        if not text:
+            continue
+        out.append({"speaker": turn["speaker"], "text": text})
+        budget -= len(text)
+        if budget <= 0:
+            break
+    return list(reversed(out))
+
+
 @dataclass(frozen=True)
 class Snapshot:
     session_id: str
@@ -65,9 +199,10 @@ class Snapshot:
         return observations
 
     def prompt_context(self) -> dict:
-        return {
+        data = {
             "goal": self.goal,
             "context_revision": self.revision,
+            "recent_dialogue": merged_recent_dialogue(self.observations),
             "observations": self.observation_records(),
             "recent_window": {
                 "start": self.as_of - 300, "end": self.as_of,
@@ -91,6 +226,7 @@ class Snapshot:
             "restored_history_requires_fresh_evidence": self.restored,
             "inspection_results": json.loads(self.inspection_results),
         }
+        return data
 
 
 @dataclass
@@ -192,9 +328,17 @@ class ContextStore:
             duplicate_screen = False
             if kind == "screen":
                 visual = ScreenReading.model_validate(reading) if reading is not None else None
-                fingerprint = text_hash(normalize_screen(text) + (
-                    json.dumps(visual.model_dump(exclude={"visible_text", "inferred_task"}), sort_keys=True) if visual else ""
-                ))
+                prose_reading = bool(visual is not None and not visual.code_blocks)
+                visual_meta = (
+                    json.dumps(
+                        visual.model_dump(exclude={"visible_text", "inferred_task", "facts", "uncertainties"}),
+                        sort_keys=True,
+                    )
+                    if visual else ""
+                )
+                fingerprint = text_hash(
+                    normalize_screen_for_fingerprint(text, prose_reading=prose_reading) + visual_meta
+                )
                 if fingerprint == self._screen_fingerprint:
                     if not keep_repeats:
                         return None

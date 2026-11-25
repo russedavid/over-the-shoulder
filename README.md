@@ -147,14 +147,14 @@ A dedicated MIDI controller keeps OTSC controls out of the Cmd/Ctrl/Option (Alt)
 
 These bindings match the note map in the [custom Keychron K0 Max MIDI firmware](https://github.com/russedavid/k0-max-midi). Install that firmware following its instructions, connect the keypad over **USB in Cable mode**, and press the knob to enter MIDI mode; cyan lighting indicates that it is active. The keypad starts in keyboard mode after power-up, and another knob press returns to keyboard mode. This firmware's MIDI transport requires USB; Bluetooth and the 2.4 GHz receiver carry keyboard input only.
 
-The layout below shows each physical control, its MIDI note number, and its OTSC function. Knob turns browse older/newer versions within the selected output type; `/` and `*` switch types, and Enter resumes live updates for the selected type and Say. M3 sends the next question during practice and opens Context otherwise. M4 opens Observed files in Debug; M1/M2 return to actionable output. M5 shows or hides the capture frame.
+The layout below shows each physical control, its MIDI note number, and its OTSC function. Knob turns browse older/newer versions within the selected output type; `/` and `*` switch types, and Enter resumes live updates for the selected type and Say. M3 sends the next question during practice (unassigned otherwise); M1/M2 return to actionable output; Square and X invert the Say and main windows independently; M5 shows or hides the capture frame.
 
 ```text
 MIDI channel 1. Bracketed numbers are MIDI note numbers.
 
 +-------------------+-----------------+-----------------+-----------------+-----------------+
 | KNOB              | Circle [38]     | Triangle [39]   | Square [40]     | X [41]          |
-| CCW 36: Older     | Help now        | Follow/pause    | Freeze/unfreeze | New task        |
+| CCW 36: Older     | Help now        | Follow/pause    | Invert Say      | Invert main     |
 | CW 37: Newer      |                 |                 |                 |                 |
 | Press: MIDI/keys  |                 |                 |                 |                 |
 +-------------------+-----------------+-----------------+-----------------+-----------------+
@@ -165,10 +165,10 @@ MIDI channel 1. Bracketed numbers are MIDI note numbers.
 | Say               | Half page up    | Move up         | Half page down  | Bigger          |
 +-------------------+-----------------+-----------------+-----------------+                 |
 | M3 [52]           | 4 [53]          | 5 [54]          | 6 [55]          |                 |
-| Context           | Move left       | Move down       | Move right      |                 |
+| Practice Next     | Move left       | Move down       | Move right      |                 |
 +-------------------+-----------------+-----------------+-----------------+-----------------+
 | M4 [56]           | 1 [57]          | 2 [58]          | 3 [59]          | Enter [60]      |
-| Observed files    | Copy clean      | Center window   | Capture now     | Latest / live   |
+| (unused)          | (unused)        | Center window   | (unused)        | Latest / live   |
 +-------------------+-----------------------------------+-----------------+                 |
 | M5 [61]           | 0 [62]                            | . [63]          |                 |
 | Capture frame     | Voice start/stop                  | Click-through   |                 |
@@ -180,22 +180,22 @@ OTSC listens on **MIDI channel 1** (channel `0` in mido). Only note-on messages 
 | Key | MIDI note | Action |
 |---|---:|---|
 | Knob counterclockwise / clockwise | 36 / 37 | Older / Newer version of the selected type; remain held. |
-| Circle | 38 | Help now. |
+| Circle | 38 | Help now (immediately request a fresh answer, bypassing automatic speech settling). |
 | Triangle | 39 | Start / pause following. |
-| Square | 40 | Freeze / unfreeze output. |
-| X | 41 | Clear and start a new task. |
+| Square | 40 | Invert Say window colors (switches between dark/white-text and light/black-text independently of the main window). |
+| X | 41 | Invert main window colors (switches between dark/bright-text and normal independently of the Say window). |
 | M1 / M2 | 42 / 47 | Return to actionable outputs / suggested replies (or quick guidance); leave Debug. |
-| M3 | 52 | Next question during active practice; otherwise Context in Debug. |
-| M4 | 56 | Observed files in Debug. |
+| M3 | 52 | Next question during active practice; unassigned outside practice. |
+| M4 | 56 | Unassigned (no action). |
 | M5 | 61 | Show / hide the capture frame; retain the selected capture area when hidden. |
 | Num/Clear | 43 | Show / hide window. |
 | / and * | 44 / 45 | Previous / next output type; preserve each type's viewing position. |
 | - and + | 46 / 51 | Shrink / enlarge in 50-point steps, respecting minimum size. |
 | 7 and 9 | 48 / 50 | Scroll up / down by half the visible pane; retain 50% overlap, hold the answer and stop at its edges. |
 | 8 / 4 / 5 / 6 | 49 / 53 / 54 / 55 | Move up / left / down / right in the traditional arrow arrangement. |
-| 1 | 57 | Copy clean output. |
+| 1 | 57 | Unassigned (no action). |
 | 2 | 58 | Center window. |
-| 3 | 59 | Capture now. |
+| 3 | 59 | Unassigned (no action). |
 | Enter | 60 | Latest output; resume the selected main category and Say. |
 | 0 | 62 | Start / finish a voice question and request help. |
 | . | 63 | Toggle click-through: at most 5% background opacity, fully opaque output text. |

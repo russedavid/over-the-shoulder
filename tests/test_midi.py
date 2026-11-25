@@ -16,35 +16,38 @@ class MidiTests(unittest.TestCase):
         controller = MidiInput(events)
         expected = {
             36: "older_output", 37: "newer_output",
-            38: "help", 39: "follow", 40: "pin", 41: "new_task",
+            38: "help", 39: "follow", 40: "invert_say_colors", 41: "invert_colors",
             42: "view_artifact", 43: "visibility", 44: "previous_artifact", 45: "next_artifact", 46: "smaller",
             47: "view_conversation", 48: "page_up", 49: "up", 50: "page_down", 51: "bigger",
             52: "view_context", 53: "left", 54: "down", 55: "right",
-            56: "view_files", 57: "copy_clean", 58: "center", 59: "capture", 60: "latest_output",
+            58: "center", 60: "latest_output",
             61: "capture_window", 62: "voice_question", 63: "click_through",
         }
         for number, action in expected.items():
             controller.receive(note(number))
             self.assertEqual(events.get_nowait(), {"type": "midi", "note": number, "action": action})
+        for unused in (56, 57, 59):
+            controller.receive(note(unused))
+        self.assertTrue(events.empty())
 
     def test_releases_other_message_types_and_duplicate_presses_do_not_trigger(self):
         events = queue.Queue()
         now = [0.0]
         controller = MidiInput(events, clock=lambda: now[0])
-        controller.receive(note(38))
+        controller.receive(note(39))
         now[0] = 0.10
-        controller.receive(note(38))
-        controller.receive(note(59))
-        controller.receive(note(38, kind="note_off"))
-        controller.receive(note(38, velocity=0))
-        controller.receive(note(38, kind="control_change"))
+        controller.receive(note(39))
+        controller.receive(note(58))
+        controller.receive(note(39, kind="note_off"))
+        controller.receive(note(39, velocity=0))
+        controller.receive(note(39, kind="control_change"))
         controller.receive(note(99))
         now[0] = 0.16
-        controller.receive(note(38))
-        self.assertEqual([events.get_nowait()["action"] for _ in range(events.qsize())], ["help", "capture", "help"])
+        controller.receive(note(39))
+        self.assertEqual([events.get_nowait()["action"] for _ in range(events.qsize())], ["follow", "center", "follow"])
         controller.close()
         now[0] = 1.0
-        controller.receive(note(38))
+        controller.receive(note(39))
         self.assertTrue(events.empty())
 
     def test_fast_knob_turns_preserve_every_detent_and_direction(self):
@@ -63,7 +66,7 @@ class MidiTests(unittest.TestCase):
         controller = MidiInput(events)
         for channel in range(1, 16):
             controller.receive(note(36, channel=channel))
-            controller.receive(note(38, channel=channel))
+            controller.receive(note(39, channel=channel))
         self.assertTrue(events.empty())
         controller.receive(note(36, channel=0))
         self.assertEqual(events.get_nowait()["action"], "older_output")

@@ -16,6 +16,7 @@ class SayWindow(NSObject):
         self.controller = controller
         self.display_identity = None
         self.updating = False
+        self.inverted = True
         x, y, width, height = controller.settings.say_window_bounds
         style = (A.NSWindowStyleMaskTitled | A.NSWindowStyleMaskClosable
                  | A.NSWindowStyleMaskMiniaturizable | A.NSWindowStyleMaskResizable)
@@ -26,7 +27,6 @@ class SayWindow(NSObject):
         self.window.setReleasedWhenClosed_(False)
         self.window.setMinSize_((360, 220))
         self.window.setLevel_(A.NSFloatingWindowLevel)
-        self.window.setBackgroundColor_(color("f8f4ec"))
         self.root = FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, width, height))
         self.window.setContentView_(self.root)
         self.scroll, self.text = scroll_text(self.root)
@@ -34,6 +34,7 @@ class SayWindow(NSObject):
         self.text.setFont_(A.NSFont.systemFontOfSize_(18))
         self.text.setDelegate_(self)
         self.scroll.setBorderType_(A.NSNoBorder)
+        self.apply_theme()
         self.root.layout_owner = self
         self.relayout()
         bounds = self.window.frame()
@@ -67,9 +68,40 @@ class SayWindow(NSObject):
         self.controller.save_recovery_checkpoint()
 
     @objc.python_method
+    def set_inverted(self, enabled):
+        self.inverted = bool(enabled)
+        self.apply_theme()
+
+    @objc.python_method
+    def apply_theme(self):
+        inverted = bool(getattr(self, "inverted", True))
+        overlay = bool(self.window.ignoresMouseEvents())
+        bg_hex = "000000" if inverted else "ffffff"
+        fg_hex = "ffffff" if inverted else "000000"
+        self.root.inverted = inverted
+        self.root.background_hex = bg_hex
+        self.window.setAppearance_(
+            A.NSAppearance.appearanceNamed_(A.NSAppearanceNameDarkAqua if inverted else A.NSAppearanceNameAqua)
+        )
+        fg = color(fg_hex)
+        bg = color(bg_hex)
+        if overlay:
+            self.root.background_alpha = 0.0
+        else:
+            self.window.setBackgroundColor_(bg)
+            self.root.background_alpha = 1.0
+            self.scroll.setBackgroundColor_(bg)
+            self.text.setBackgroundColor_(bg)
+        self.text.setTextColor_(fg)
+        self.text.setInsertionPointColor_(fg)
+        self.root.setNeedsDisplay_(True)
+        self.text.setNeedsDisplay_(True)
+
+    @objc.python_method
     def set_click_through(self, enabled):
         self.window.setIgnoresMouseEvents_(enabled)
-        set_overlay_appearance(self.window, self.root, enabled, panes=[(self.scroll, self.text)])
+        set_overlay_appearance(self.window, self.root, enabled, panes=[(self.scroll, self.text)], root_alpha=0.0)
+        self.apply_theme()
 
     def textViewDidChangeSelection_(self, notification):
         if not self.updating and self.text.selectedRange().length:
