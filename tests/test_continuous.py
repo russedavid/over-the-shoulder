@@ -90,6 +90,164 @@ class TimelineTests(unittest.TestCase):
         context.add("screen", altered.visible_text, "screen", reading=altered, keep_repeats=True)
         self.assertGreater(context.revision, revision)
 
+    def test_prose_ocr_heading_and_summary_jitter_does_not_bump_revision_but_code_edits_do(self):
+        context = ContextStore()
+        first = reading("# Document title\n\nSection 1: Project scope\nand discovery")
+        first.facts = ["Section 1 covers project scope"]
+        first.uncertainties = ["No scale stated"]
+        context.add("screen", first.visible_text, "screen", reading=first, keep_repeats=True)
+        rev = context.evidence_revision
+        jitter = reading("## Document title\n\nSection 1: Project scope and discovery")
+        jitter.facts = ["The doc outlines project scope"]
+        jitter.uncertainties = ["Traffic numbers not given"]
+        context.add("screen", jitter.visible_text, "screen", reading=jitter, keep_repeats=True)
+        self.assertEqual(context.evidence_revision, rev)
+        changed = reading("## Document title\n\nSection 1: Project scope and architecture")
+        context.add("screen", changed.visible_text, "screen", reading=changed, keep_repeats=True)
+        self.assertGreater(context.evidence_revision, rev)
+
+    def test_calm_auto_waits_for_other_speaker_chunks_ignores_user_only_speech_and_dedupes_prose_screens(self):
+        from types import SimpleNamespace
+
+        from otsc.app import Controller
+        from otsc.context import (
+            added_prose_text,
+            has_question_or_directive,
+            meaningful_prose_change,
+            merged_recent_dialogue,
+        )
+
+        self.assertFalse(meaningful_prose_change(
+            "## Document title\nShared Design Document\nSection 1: Project scope and discovery",
+            "# Document title\nShared Design Document\nSection 1: Project scope\nand discovery",
+        ))
+        self.assertTrue(meaningful_prose_change(
+            "Section 1: Project scope and discovery",
+            "Section 2: System Architecture. Walk me through end-to-end architecture, data flow, and label generation.",
+        ))
+        self.assertFalse(has_question_or_directive("The platform serves millions of active users across several regions."))
+        self.assertFalse(has_question_or_directive("Shared Design Document. Please use this document during the session."))
+        self.assertTrue(has_question_or_directive("What are the top three to five questions you need to ask to define the initial scope?"))
+        self.assertTrue(has_question_or_directive("Walk me through your end-to-end system architecture."))
+        self.assertTrue(has_question_or_directive("Our legal team won't let records leave EU servers."))
+        self.assertTrue(has_question_or_directive("Actually, assume 10x traffic during peak week."))
+        self.assertTrue(has_question_or_directive("Let's move on to deployment and monitoring."))
+        self.assertTrue(has_question_or_directive("We launched last month and accuracy dropped 15%, take a look."))
+        self.assertTrue(has_question_or_directive("Imagine that we are designing a simple file system. Write a function that returns the size."))
+        self.assertIn("How do you handle spikes?", added_prose_text("Project background.", "Project background.\nHow do you handle spikes?"))
+
+        # Code-editor OCR section header jitter around indented code must NOT bump revision,
+        # while a real code/indentation edit still does.
+        code_ctx = ContextStore()
+        code_a = "## Meeting header\nWorkspace session\n## Code editor\ndef size(fs, eid):\n  return 0"
+        code_b = "### Call header\nWorkspace session\n### Code editor — size function\ndef size(fs, eid):\n  return 0"
+        code_c = "### Call header\nWorkspace session\n### Code editor — size function\ndef size(fs, eid):\n    return 0"
+        code_ctx.add("screen", code_a, "screen", reading=reading(code_a), keep_repeats=True)
+        code_rev = code_ctx.evidence_revision
+        code_ctx.add("screen", code_b, "screen", reading=reading(code_b), keep_repeats=True)
+        self.assertEqual(code_ctx.evidence_revision, code_rev)
+        code_ctx.add("screen", code_c, "screen", reading=reading(code_c), keep_repeats=True)
+        self.assertGreater(code_ctx.evidence_revision, code_rev)
+
+        ctx = ContextStore()
+        ctx.add("speech", "First part of question", "system", "other_people", at=10.0)
+        ctx.add("speech", "and second part.", "system", "other_people", at=13.0)
+        ctx.add("speech", "I would build an Orders API", "microphone", "primary_user", at=20.0)
+        ctx.add("speech", "with sorted order IDs.", "microphone", "primary_user", at=24.0)
+        dialogue = merged_recent_dialogue(ctx.observations)
+        self.assertEqual(len(dialogue), 2)
+        self.assertEqual(dialogue[0]["text"], "First part of question and second part.")
+        self.assertEqual(dialogue[1]["text"], "I would build an Orders API with sorted order IDs.")
+
+        # End-to-end via real apply_context_event:
+        now = [100.0]
+        ui_ctx = ContextStore(clock=lambda: now[0])
+        ui = SimpleNamespace(
+            running=True,
+            context=ui_ctx,
+            coordinator=SimpleNamespace(current=None),
+            auto_speech_speaker="",
+            auto_speech_last_at=0.0,
+            auto_speech_burst_start=0.0,
+            auto_speech_term="",
+            auto_speech_burst_text="",
+            last_other_speech_at=0.0,
+            last_primary_speech_at=0.0,
+            calm_auto_eligible_rev=-1,
+            calm_auto_triggered_rev=-1,
+            calm_auto_last_prose_screen="",
+        )
+        with patch("otsc.app.time.monotonic", side_effect=lambda: now[0]):
+            # Blank/boilerplate doc & background intro must NOT trigger automatically.
+            Controller.apply_context_event(ui, {
+                "type": "screen",
+                "screen": ("Shared Design Document\nPlease use this doc during the session.", ""),
+                "reading": reading("Shared Design Document\nPlease use this doc during the session.").model_dump(),
+                "at": now[0],
+            })
+            self.assertFalse(Controller.calm_auto_has_eligible_change(ui))
+            now[0] = 105.0
+            Controller.apply_context_event(ui, {
+                "type": "speech",
+                "text": "The platform serves millions of active users across several regions.",
+                "channel": "system",
+                "speaker": "other_people",
+                "at": now[0],
+            })
+            self.assertFalse(Controller.calm_auto_has_eligible_change(ui))
+            # Other participant asks a real question -> eligible, waits across ASR chunk gap (5.5s for '?').
+            now[0] = 110.0
+            Controller.apply_context_event(ui, {
+                "type": "speech",
+                "text": "What are the top three questions you would ask to scope the project?",
+                "channel": "system",
+                "speaker": "other_people",
+                "at": now[0],
+            })
+            self.assertTrue(Controller.calm_auto_has_eligible_change(ui))
+            self.assertTrue(Controller.calm_auto_should_wait(ui, 114.5))
+            self.assertFalse(Controller.calm_auto_should_wait(ui, 115.6))
+            # Primary user taking the floor with substantive speech ends the wait immediately.
+            now[0] = 112.0
+            Controller.apply_context_event(ui, {
+                "type": "speech",
+                "text": "Okay, so first I would clarify the target outcome.",
+                "channel": "microphone",
+                "speaker": "primary_user",
+                "at": now[0],
+            })
+            self.assertFalse(Controller.calm_auto_should_wait(ui, 112.1))
+            ui.calm_auto_triggered_rev = ui_ctx.evidence_revision
+            # Scrolling own notes while speaking must NOT trigger a prose refresh.
+            now[0] = 115.0
+            Controller.apply_context_event(ui, {
+                "type": "screen",
+                "screen": ("Shared Design Document\nMy typed notes: pilot signed-in users, record lookup, how should I phrase this?", ""),
+                "reading": reading("Shared Design Document\nMy typed notes: pilot signed-in users, record lookup, how should I phrase this?").model_dump(),
+                "at": now[0],
+            })
+            self.assertFalse(Controller.calm_auto_has_eligible_change(ui))
+            # Code visible on screen ALWAYS triggers even while speaking.
+            now[0] = 116.0
+            code_reading = reading("def solve(nums):\n    return sum(nums)").model_dump()
+            code_reading["code_blocks"] = [{"path": "sol.py", "language": "python", "content": "def solve(nums):\n    return sum(nums)", "complete": True}]
+            Controller.apply_context_event(ui, {
+                "type": "screen",
+                "screen": ("def solve(nums):\n    return sum(nums)", ""),
+                "reading": code_reading,
+                "at": now[0],
+            })
+            self.assertTrue(Controller.calm_auto_has_eligible_change(ui))
+            # Burst cap at 22s from when the question first became eligible (not pre-question background talk).
+            ui.last_primary_speech_at = 0.0
+            ui.auto_speech_burst_start = 100.0
+            ui.calm_auto_eligible_since = 120.0
+            ui.last_other_speech_at = 121.5
+            ui.auto_speech_term = ""
+            self.assertTrue(Controller.calm_auto_should_wait(ui, 122.2))
+            ui.last_other_speech_at = 141.5
+            self.assertFalse(Controller.calm_auto_should_wait(ui, 142.2))
+
     def test_diagram_and_previous_substantive_answer_survive_a_quick_followup(self):
         context = ContextStore()
         context.set_goal("Draw a delivery system")

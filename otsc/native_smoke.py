@@ -234,8 +234,27 @@ def check_say_window(c, directory):
     private_write(directory / "say-window-bottom.png", bytes(bitmap.representationUsingType_properties_(A.NSBitmapImageFileTypePNG, {})))
     c.set_click_through(True)
     assert companion.window.ignoresMouseEvents() and companion.window.alphaValue() == 1
-    assert companion.text.textColor().alphaComponent() == 1
+    assert companion.text.textColor().alphaComponent() == 1 and companion.root.background_alpha == 0.0
+    bitmap = companion.root.bitmapImageRepForCachingDisplayInRect_(companion.root.bounds())
+    companion.root.cacheDisplayInRect_toBitmapImageRep_(companion.root.bounds(), bitmap)
+    private_write(directory / "say-window-transparent.png", bytes(bitmap.representationUsingType_properties_(A.NSBitmapImageFileTypePNG, {})))
+    with Image.open(directory / "say-window-transparent.png").convert("RGBA") as picture:
+        assert picture.getpixel((picture.width - 40, picture.height // 2))[3] == 0
+        assert picture.getpixel((4, 4))[3] == 0
+        assert sum(a > 245 and min(r, g, b) > 220 for r, g, b, a in picture.getdata()) > 40
+    c.midi_action("invert_say_colors")
+    assert not companion.inverted and not c.main_inverted and companion.root.background_alpha == 0.0
+    bitmap = companion.root.bitmapImageRepForCachingDisplayInRect_(companion.root.bounds())
+    companion.root.cacheDisplayInRect_toBitmapImageRep_(companion.root.bounds(), bitmap)
+    private_write(directory / "say-window-transparent-light.png", bytes(bitmap.representationUsingType_properties_(A.NSBitmapImageFileTypePNG, {})))
+    with Image.open(directory / "say-window-transparent-light.png").convert("RGBA") as picture:
+        assert picture.getpixel((picture.width - 40, picture.height // 2))[3] == 0
+        assert picture.getpixel((4, 4))[3] == 0
+        assert sum(a > 245 and max(r, g, b) < 40 for r, g, b, a in picture.getdata()) > 40
     c.set_click_through(False)
+    assert companion.root.background_alpha == 1.0 and companion.root.background_hex == "ffffff"
+    c.midi_action("invert_say_colors")
+    assert companion.inverted and companion.root.background_alpha == 1.0 and companion.root.background_hex == "000000"
     checkpoint = c.make_checkpoint()
     expected_frame = capture_placement(companion.window)
     companion.window.performClose_(None)
@@ -500,8 +519,13 @@ def check_code(c, directory, original):
         assert c.browser.active_key != SAY
         press(45)
         assert c.browser.active_key == SAY and c.browser.visible.id == notes_cursor
-        for note, key in ((52, CONTEXT), (56, FILES)):
-            press(note)
+        press(52)
+        midi.receive(SimpleNamespace(type="note_on", note=56, velocity=100, channel=0))
+        assert injected.empty() and not c.debug_mode
+        c.set_debug(True)
+        for key in (CONTEXT, FILES):
+            c.browser.select_type(key)
+            c.show_selected_output()
             assert c.debug_mode and c.browser.active_key == key
             assert not c.older.isEnabled() and not c.newer.isEnabled()
         c.browser.select_type(artifact_key("_assistance_plan"))
@@ -528,7 +552,7 @@ def check_code(c, directory, original):
         press(46)
         assert c.window.frame().size.width == size.width
         press(58)
-        press(57)
+        c.copyClean_(None)
         assert str(A.NSPasteboard.generalPasteboard().stringForType_(A.NSPasteboardTypeString)) == c.copy_text()
         assert c.window.sharingType() == A.NSWindowSharingNone
         c.toggleSharing_(None)
@@ -541,10 +565,27 @@ def check_code(c, directory, original):
     c.show_selected_output()
     c.set_click_through(True)
     assert c.window.alphaValue() == 1 and not c.output_text().drawsBackground()
+    assert all(c.controls[k].isHidden() for k in ("help", "start", "capture", "capture_window", "settings", "debug"))
+    assert all(v.isHidden() for v in (c.types_label, c.pin, c.copy, c.copy_notes, c.export, c.older, c.newer, c.latest, c.version_label, c.activity, c.annotation))
+    assert not c.output_title.isHidden() and not c.types_scroll.isHidden()
     c.save_view_image(directory / "transparent-output.png")
     check_pixels(c, directory / "transparent-output.png")
+    c.midi_action("invert_colors")
+    assert c.main_inverted and c.root.background_alpha == 0.0 and c.window.alphaValue() == 1
+    c.save_view_image(directory / "transparent-inverted-output.png")
+    with Image.open(directory / "transparent-inverted-output.png").convert("RGBA") as picture:
+        scale = picture.width / c.root.bounds().size.width
+        box = c.output_scroll().frame()
+        assert picture.getpixel((int((box.origin.x + box.size.width - 30) * scale), int((box.origin.y + box.size.height - 24) * scale)))[3] == 0
+        crop = picture.crop((int((box.origin.x + 10) * scale), int((box.origin.y + 10) * scale),
+                             int((box.origin.x + 360) * scale), int((box.origin.y + 140) * scale)))
+        assert sum(a > 245 and max(r, g, b) > 180 for r, g, b, a in crop.getdata()) > 40
+    c.midi_action("invert_colors")
+    assert not c.main_inverted and c.root.background_alpha == 0.05
     c.applicationShouldHandleReopen_hasVisibleWindows_(None, True)
     assert not c.window.ignoresMouseEvents() and c.output_text().drawsBackground() and c.window.alphaValue() == 1
+    assert not any(c.controls[k].isHidden() for k in ("help", "start", "capture", "capture_window", "settings", "debug"))
+    assert not any(v.isHidden() for v in (c.types_label, c.pin, c.copy, c.export, c.older, c.newer, c.latest, c.version_label, c.activity))
     check_diff(c, directory, original)
     c.browser.select_type(code_key)
     c.show_selected_output()

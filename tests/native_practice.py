@@ -216,8 +216,8 @@ with objc.autorelease_pool():
         until(lambda: (practice_directory(ui.practice) / "review.html").exists())
         assert not ui.practice.active and not ui.running and len(snapshots) == before
         ui.midi_action("view_context")
-        assert ui.debug_mode
-        checks.append("Closing panel does not close OTSC; Finish exports without another answer; M3 reverts to Context")
+        assert not ui.debug_mode and not ui.practice.active
+        checks.append("Closing panel does not close OTSC; Finish exports without another answer; M3 is inactive outside Practice")
 
         ui.practice_window.selector.selectItemAtIndex_(1)
         ui.practice_window.refresh()

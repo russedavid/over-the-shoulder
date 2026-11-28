@@ -20,7 +20,13 @@ from otsc.capture_filter import CaptureFilter, quarantine_legacy_context
 from otsc.capture_frame import CaptureFrame
 from otsc.code_rendering import artifact_document, commented_code, draft_document, language_info
 from otsc.code_view import code_scroll
-from otsc.context import ContextStore
+from otsc.context import (
+    ContextStore,
+    added_prose_text,
+    has_question_or_directive,
+    meaningful_prose_change,
+    normalize_screen,
+)
 from otsc.context_builder import ContextBuilder
 from otsc.demo import seed_demo
 from otsc.diagram import diagram_layout, diagram_svg, edge_geometry
@@ -31,8 +37,10 @@ from otsc.native import (
     FlippedView,
     OutputTypeButton,
     button,
+    clean_inline_markdown,
     color,
     field,
+    format_readable_tables,
     frame,
     label,
     popup,
@@ -122,6 +130,23 @@ class DiagramView(FlippedView):
         )
 
 
+_BACKCHANNEL_PHRASES = frozenset({
+    "yeah", "yep", "yes", "ok", "okay", "mm", "mm-hmm", "mmhmm", "mhm", "uh", "um", "uh-huh", "hmm", "huh",
+    "right", "sure", "cool", "all right", "alright", "got it", "makes sense",
+    "sounds good", "perfect", "great", "thanks", "thank you", "ha", "oh", "oh okay",
+})
+
+
+def _is_backchannel(text: str) -> bool:
+    cleaned = " ".join("".join(ch if ch.isalnum() or ch in " -'" else " " for ch in text.casefold()).split())
+    if not cleaned:
+        return True
+    if cleaned in _BACKCHANNEL_PHRASES:
+        return True
+    words = cleaned.split()
+    return len(words) <= 3 and all(w in _BACKCHANNEL_PHRASES for w in words)
+
+
 class Controller(NSObject):
     def initWithOptions_(self, options):
         self = objc.super(Controller, self).init()
@@ -156,12 +181,14 @@ class Controller(NSObject):
             source=getattr(options, "trace_source", "interactive"),
         )
         self.coordinator = CategoryCoordinator(
-            self.context, self.get_provider, hourly_limit=self.settings.hourly_requests, trace=self.trace, independent_quick=True
+            self.context, self.get_provider, hourly_limit=self.settings.hourly_requests, trace=self.trace,
+            independent_quick=True,
         )
         self.output_history = OutputHistory(on_append=self.store_output)
         self.visual_output = None
         self.browser = OutputBrowser()
         self.debug_mode = False
+        self.main_inverted = False
         self.composer_open = False
         self.notice_text = ""
         self.delivery_diagnostics = deque(maxlen=100)
@@ -176,6 +203,18 @@ class Controller(NSObject):
         self.context_build_pending = False
         self.auto_help_pending = False
         self.next_answer_attempt = 0
+        self.auto_speech_last_at = 0.0
+        self.auto_speech_burst_start = 0.0
+        self.auto_speech_speaker = ""
+        self.auto_speech_term = ""
+        self.auto_speech_burst_text = ""
+        self.last_other_speech_at = 0.0
+        self.last_primary_speech_at = 0.0
+        self.calm_auto_eligible_rev = -1
+        self.calm_auto_eligible_since = 0.0
+        self.calm_auto_triggered_rev = -1
+        self.calm_auto_last_prose_screen = ""
+        self.calm_auto_last_code = ""
         self.checkpoint_signature = None
         self.checkpoint_at = 0
         self.loaded_base_hashes = {}
@@ -240,7 +279,7 @@ class Controller(NSObject):
             self.recovery_writer = RecoveryWriter(getattr(options, "recovery_directory", None))
             self.remember_window()
         self.timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-            0.10, self, "tick:", None, True
+            0.04, self, "tick:", None, True
         )
         if self.demo:
             seed_demo(self.context, design=bool(options.design_demo))
@@ -644,6 +683,8 @@ class Controller(NSObject):
             ("Show / hide Say window", "toggleSayWindow:", ""),
             ("Capture primary display", "capturePrimaryDisplay:", ""),
             ("Toggle click-through", "toggleClickThrough:", "i"),
+            ("Invert main window colors", "toggleInvertColors:", ""),
+            ("Invert Say window colors", "toggleInvertSayColors:", ""),
             ("Toggle debug view", "toggleDebug:", "d"),
             ("Hide / show window", "toggleVisibility:", ""),
             ("New task", "newTask:", "n"),
@@ -698,18 +739,20 @@ class Controller(NSObject):
         if not hasattr(self, "status"):
             return
         w, h = self.root.bounds().size
+        overlay = bool(self.window.ignoresMouseEvents())
         x, toolbar_y = 12, 12
         for name, width in [("help", 88), ("start", 130), ("capture", 100), ("capture_window", 136), ("say_window", 112),
                             ("task", 72), ("practice", 98), ("new", 86), ("settings", 82), ("debug", 76)]:
+            self.controls[name].setHidden_(overlay)
             if x + width > w - 12:
                 x, toolbar_y = 12, toolbar_y + 36
             frame(self.controls[name], x, toolbar_y, width, 30)
             x += width + 4
-        expanded = self.composer_open or self.debug_mode
+        expanded = (self.composer_open or self.debug_mode) and not overlay
         for control in (self.goal, self.source, self.add_button, self.input_scroll, self.controls["project"], self.controls["sharing"],
                         self.setup_selector, self.setup_load, self.setup_status):
             control.setHidden_(not expanded)
-        top = toolbar_y + 46
+        top = 12 if overlay else toolbar_y + 46
         if expanded:
             frame(self.setup_selector, 14, top, min(330, w - 420), 28)
             frame(self.setup_load, min(350, w - 390), top, 130, 28)
@@ -724,10 +767,11 @@ class Controller(NSObject):
             top += 112
         sidebar = min(236, max(194, w * .22))
         main_x, main_w = sidebar + 24, w - sidebar - 40
-        bottom = h - (148 if self.debug_mode else 106)
+        bottom = (h - 12) if overlay else h - (148 if self.debug_mode else 106)
+        self.types_label.setHidden_(overlay)
         frame(self.types_label, 18, top, sidebar - 12, 24)
-        frame(self.types_scroll, 12, top + 30, sidebar, h - top - 70)
-        frame(self.output_title, main_x, top, main_w - 174, 27)
+        frame(self.types_scroll, 12, top if overlay else top + 30, sidebar, (h - top - 12) if overlay else (h - top - 70))
+        frame(self.output_title, main_x, top, main_w if overlay else main_w - 174, 27)
         frame(self.annotation, w - 188, top, 176, 28)
         notice_height = 42 if self.notice_text else 0
         self.notice_label.setHidden_(not self.notice_text)
@@ -749,6 +793,11 @@ class Controller(NSObject):
             _, height = diagram_layout(self.graph.artifact, width)
             self.graph.setFrameSize_((width, height + 240))
             self.graph.setNeedsDisplay_(True)
+        for control in (self.pin, self.copy, self.export, self.older, self.newer, self.latest, self.version_label, self.activity):
+            control.setHidden_(overlay)
+        if overlay:
+            self.annotation.setHidden_(True)
+            self.copy_notes.setHidden_(True)
         for control, offset, width in [(self.pin, 0, 72), (self.copy, 76, 100), (self.copy_notes, 180, 155), (self.export, 339, 88)]:
             frame(control, main_x + offset, bottom + 10, width, 30)
         frame(self.version_label, main_x, bottom + 52, max(90, main_w - 260), 25)
@@ -756,7 +805,7 @@ class Controller(NSObject):
         frame(self.newer, w - 178, bottom + 48, 76, 30)
         frame(self.latest, w - 98, bottom + 48, 82, 30)
         frame(self.activity, 18, h - 36, sidebar - 10, 24)
-        self.status.setHidden_(not self.debug_mode)
+        self.status.setHidden_(overlay or not self.debug_mode)
         frame(self.status, main_x, h - 57, main_w, 46)
         rows = self.browser.rows(self.debug_mode)
         width = self.types_scroll.contentSize().width
@@ -869,6 +918,13 @@ class Controller(NSObject):
             self.flush_context()
             should_request = not getattr(self, "practice_pending", None) or self.commit_practice_prompt()
             if should_request:
+                self.auto_speech_speaker = ""
+                self.auto_speech_burst_start = 0.0
+                self.auto_speech_term = ""
+                self.auto_speech_burst_text = ""
+                self.last_other_speech_at = 0.0
+                self.calm_auto_eligible_since = 0.0
+                self.calm_auto_triggered_rev = self.context.evidence_revision
                 self.coordinator.request(manual=True)
             self.finish_voice_capture()
 
@@ -994,6 +1050,12 @@ class Controller(NSObject):
                 if "_restored_source_id" in item:
                     self.filter_restore_backlog.appendleft(item)
         self.context_build_pending = self.auto_help_pending = False
+        self.auto_speech_speaker = ""
+        self.auto_speech_burst_start = 0.0
+        self.auto_speech_term = ""
+        self.auto_speech_burst_text = ""
+        self.last_other_speech_at = 0.0
+        self.calm_auto_eligible_since = 0.0
         self.capture_request_after = False
         self.pending_manual = False
         self.manual_help_pending = False
@@ -1188,10 +1250,24 @@ class Controller(NSObject):
             if (not restoring and (self.running or self.auto_help_pending) and not self.manual_help_pending
                     and not self.voice_recording and Controller.practice_answers_ready(self)):
                 if now >= self.next_answer_attempt:
-                    requested = self.coordinator.request()
-                    self.next_answer_attempt = now + (0.1 if requested else 1)
-                    if requested or self.context.revision == self.coordinator.last_requested_revision:
+                    if Controller.calm_auto_should_wait(self, now):
+                        self.next_answer_attempt = now + 0.1
+                    elif Controller.calm_auto_has_eligible_change(self):
+                        requested = self.coordinator.request()
+                        if requested:
+                            self.auto_speech_speaker = ""
+                            self.auto_speech_burst_start = 0.0
+                            self.auto_speech_term = ""
+                            self.auto_speech_burst_text = ""
+                            self.last_other_speech_at = 0.0
+                            self.calm_auto_eligible_since = 0.0
+                            self.calm_auto_triggered_rev = self.context.evidence_revision
+                        self.next_answer_attempt = now + (0.1 if requested else 1)
+                        if requested or self.context.revision == self.coordinator.last_requested_revision:
+                            self.auto_help_pending = False
+                    else:
                         self.auto_help_pending = False
+                        self.next_answer_attempt = now + 0.25
         if self.options.smoke_test:
             self.smoke_tick()
         elif not self.demo:
@@ -1384,7 +1460,13 @@ class Controller(NSObject):
                 except ValueError:
                     return
                 self.work_preview = {"job": event["job"], "data": data, "status": "streaming"}
-                self.status.setStringValue_("Code & Answers · " + ("Finishing the response…" if data["complete"] else "Streaming draft…"))
+                if data["presentation"] == "code" and data["complete"]:
+                    ann = data.get("annotation_count", 0)
+                    tot = data.get("total_lines", 0)
+                    note_msg = f"Code ready · line notes ({ann}/{tot})…" if ann and tot else "Code ready · writing line notes…"
+                    self.status.setStringValue_("Code & Answers · " + note_msg)
+                else:
+                    self.status.setStringValue_("Code & Answers · " + ("Finishing the response…" if data["complete"] else "Streaming draft…"))
                 if self.browser.active_key == GUIDANCE and (not self.browser.frozen or self.held_work_preview):
                     if not self.output_text().selectedRange().length:
                         self.refresh_body()
@@ -1543,22 +1625,105 @@ class Controller(NSObject):
             self.relayout()
 
     @objc.python_method
+    def calm_auto_has_eligible_change(self):
+        """Question-gated Calm-Auto: auto-trigger only on other-participant questions/directives, code, or new visible prompts."""
+        if not self.running:
+            return True
+        eligible = getattr(self, "calm_auto_eligible_rev", None)
+        if eligible is None:
+            return True
+        return eligible > getattr(self, "calm_auto_triggered_rev", -1)
+
+    @objc.python_method
+    def calm_auto_should_wait(self, now):
+        """Wait across ASR chunk gaps while another speaker is finishing a question unless primary_user takes the floor."""
+        if not self.running:
+            return False
+        last_other = getattr(self, "last_other_speech_at", 0.0)
+        if not last_other:
+            return False
+        if getattr(self, "last_primary_speech_at", 0.0) > last_other:
+            return False
+        since_last = now - last_other
+        eligible_since = getattr(self, "calm_auto_eligible_since", 0.0) or getattr(self, "auto_speech_burst_start", 0.0) or last_other
+        since_eligible = now - eligible_since
+        term = getattr(self, "auto_speech_term", "")
+        settle = 5.5 if term == "?" else 6.0 if term in {".", "!", "…"} else 6.5
+        return since_last < settle and since_eligible < 22.0
+
+    @objc.python_method
     def apply_context_event(self, event):
         version = event.get("capture_filter_version", "")
         if event["type"] == "speech":
-            self.context.add(
+            added = self.context.add(
                 "speech", event["text"], event["channel"], event["speaker"], at=event["at"], confidence="transcribed",
                 capture_filter_version=version, observation_id=event.get("_restored_source_id", ""),
             )
+            if added and not event.get("_restored_source_id"):
+                if getattr(self, "calm_auto_eligible_rev", None) is None:
+                    self.calm_auto_eligible_rev = -1
+                now = time.monotonic()
+                if event["speaker"] == "primary_user":
+                    if not _is_backchannel(event["text"]):
+                        self.last_primary_speech_at = now
+                elif not _is_backchannel(event["text"]):
+                    if (getattr(self, "auto_speech_speaker", "") != "other_people"
+                            or now - getattr(self, "last_other_speech_at", 0.0) > 10.0):
+                        self.auto_speech_burst_start = now
+                        self.auto_speech_burst_text = ""
+                    self.auto_speech_last_at = now
+                    self.last_other_speech_at = now
+                    self.auto_speech_speaker = "other_people"
+                    stripped = event["text"].strip()
+                    self.auto_speech_term = stripped[-1] if stripped and stripped[-1] in ".?!…" else ""
+                    self.auto_speech_burst_text = (getattr(self, "auto_speech_burst_text", "") + " " + stripped).strip()
+                    if has_question_or_directive(self.auto_speech_burst_text):
+                        if not getattr(self, "calm_auto_eligible_since", 0.0):
+                            self.calm_auto_eligible_since = now
+                        self.calm_auto_eligible_rev = self.context.evidence_revision
         else:
             if "screen" in event:
+                before_rev = self.context.evidence_revision
                 text, path = event["screen"]
+                reading = event.get("reading")
                 self.context.add("screen", text, "screen", image_path=path, confidence="uncertain", at=event.get("at"),
-                                         reading=event.get("reading"), keep_repeats=True, capture_filter_version=version,
+                                         reading=reading, keep_repeats=True, capture_filter_version=version,
                                          interrupting=bool(event.get("_interrupting")),
                                          observation_id=event.get("_restored_source_id", ""))
+                if not event.get("_restored_source_id"):
+                    if getattr(self, "calm_auto_eligible_rev", None) is None:
+                        self.calm_auto_eligible_rev = -1
+                    if self.context.evidence_revision > before_rev:
+                        code_blocks = (reading.get("code_blocks") if isinstance(reading, dict) else getattr(reading, "code_blocks", None)) or ()
+                        has_code = bool(code_blocks)
+                        code_sig = "\n---\n".join(
+                            normalize_screen(b.get("content", "") if isinstance(b, dict) else getattr(b, "content", ""))
+                            for b in code_blocks
+                        ) if has_code else ""
+                        code_changed = has_code and code_sig != getattr(self, "calm_auto_last_code", "")
+                        if code_changed:
+                            self.calm_auto_last_code = code_sig
+                        prev_prose = getattr(self, "calm_auto_last_prose_screen", "")
+                        material = code_changed or (not has_code and meaningful_prose_change(prev_prose, text))
+                        added_prose = "" if has_code else added_prose_text(prev_prose, text)
+                        if not has_code and material:
+                            self.calm_auto_last_prose_screen = text
+                        now = time.monotonic()
+                        primary_talking = (now - getattr(self, "last_primary_speech_at", 0.0)) < 10.0
+                        if code_changed or not self.running:
+                            if material or not self.running:
+                                if not getattr(self, "calm_auto_eligible_since", 0.0):
+                                    self.calm_auto_eligible_since = now
+                                self.calm_auto_eligible_rev = self.context.evidence_revision
+                        elif not has_code and material and not primary_talking and has_question_or_directive(added_prose):
+                            if not getattr(self, "calm_auto_eligible_since", 0.0):
+                                self.calm_auto_eligible_since = now
+                            self.calm_auto_eligible_rev = self.context.evidence_revision
             if "files" in event:
-                self.context.set_verified_files(event["root"], event["files"])
+                if self.context.set_verified_files(event["root"], event["files"]):
+                    if not getattr(self, "calm_auto_eligible_since", 0.0):
+                        self.calm_auto_eligible_since = time.monotonic()
+                    self.calm_auto_eligible_rev = self.context.evidence_revision
 
     @objc.python_method
     def flush_context(self):
@@ -1664,13 +1829,14 @@ class Controller(NSObject):
         self.copy.setEnabled_(self.browser.visible is not None or self.browser.active_key in LIVE_DEBUG)
         self.export.setEnabled_(render_ok and self.browser.visible is not None)
         artifact = self.current_artifact()
+        overlay = bool(self.window.ignoresMouseEvents())
         code = bool(artifact and artifact.kind in {"code", "patch"})
-        self.annotation.setHidden_(not code)
+        self.annotation.setHidden_(overlay or not code)
         style = language_info(artifact.language, artifact.path)[1] if code else None
         self.annotation.setEnabled_(bool(style))
         self.annotation.setToolTip_("Show teaching notes as ordinary source comments. Gutter numbers refer to source lines."
                                    if style else "This language has no supported comment syntax; clean source is preserved.")
-        self.copy_notes.setHidden_(not code)
+        self.copy_notes.setHidden_(overlay or not code)
         self.copy_notes.setEnabled_(render_ok and bool(style) and bool(artifact and (artifact.kind == "code" or artifact.diff_context)))
         self.copy.setTitle_("Copy patch" if artifact and artifact.kind == "patch" and not artifact.diff_context else "Copy clean")
         preview = self.current_work_preview()
@@ -1897,7 +2063,12 @@ class Controller(NSObject):
             elif preview["status"] == "finished":
                 state += " · use Latest for the completed answer"
             else:
-                state += " · finishing response" if data["complete"] else " · generating"
+                if data["presentation"] == "code" and data["complete"]:
+                    ann = data.get("annotation_count", 0)
+                    tot = data.get("total_lines", 0)
+                    state += f" · code ready (notes {ann}/{tot})" if ann and tot else " · code ready"
+                else:
+                    state += " · finishing response" if data["complete"] else " · generating"
             self.output_title.setStringValue_(data["title"] + " · " + state)
             if data["presentation"] == "code":
                 try:
@@ -1912,7 +2083,8 @@ class Controller(NSObject):
                     return
                 except (ValueError, TypeError, KeyError, AttributeError) as error:
                     self.delivery_diagnostics.append({"reason": "draft_render_fallback", "error": str(error)})
-            retain_text(self.body, data["content"])
+            body_content = clean_inline_markdown(format_readable_tables(data["content"])) if data["presentation"] == "text" else data["content"]
+            retain_text(self.body, body_content)
             font = (A.NSFont.monospacedSystemFontOfSize_weight_(14, A.NSFontWeightRegular)
                     if data["presentation"] in {"code", "json"} else A.NSFont.systemFontOfSize_(15))
             current_font = self.body.font()
@@ -1948,8 +2120,9 @@ class Controller(NSObject):
         self.code_info.setHidden_(not show_code)
         self.body_scroll.setHidden_(show_diagram or show_image or show_code)
         if show_code:
-            self.output_title.setStringValue_(artifact.title)
-            self.output_title.setToolTip_(artifact.title)
+            title = artifact.title if self.debug_mode else clean_inline_markdown(artifact.title)
+            self.output_title.setStringValue_(title)
+            self.output_title.setToolTip_(title)
             self.render_code(artifact)
             return
         if key == CONTEXT and self.debug_mode:
@@ -2013,6 +2186,8 @@ class Controller(NSObject):
                 text += "\n\n" + stream.error
         else:
             text = {VISUAL: "No visualization is needed yet.", GUIDANCE: "Press Help now for the current answer or code. Start following to keep it updated."}.get(key, "Press Help now or Start following to get assistance.")
+        if not self.debug_mode and not (artifact and artifact.kind in {"code", "patch"}):
+            text = clean_inline_markdown(format_readable_tables(text))
         retain_text(self.body, text)
         self.body.setFont_(A.NSFont.monospacedSystemFontOfSize_weight_(14, A.NSFontWeightRegular) if artifact and artifact.kind in {"code", "patch"} or self.debug_mode else A.NSFont.systemFontOfSize_(15))
 
@@ -2023,8 +2198,10 @@ class Controller(NSObject):
             response = self.displayed_response()
             for item in response.artifacts if response else []:
                 if item is not artifact and item.id != "_assistance_plan" and item.kind in {"explanation", "checklist", "structured"}:
-                    document.rows.extend([CodeRow("", "note"), CodeRow(item.title, "note"),
-                                          *[CodeRow(line, "note") for line in item.annotated_text().splitlines()]])
+                    note_text = item.annotated_text() if self.debug_mode or item.kind == "structured" else clean_inline_markdown(format_readable_tables(item.annotated_text()))
+                    note_title = item.title if self.debug_mode else clean_inline_markdown(item.title)
+                    document.rows.extend([CodeRow("", "note"), CodeRow(note_title, "note"),
+                                          *[CodeRow(line, "note") for line in note_text.splitlines()]])
         except (ValueError, TypeError, KeyError) as error:
             self.code_render_error = str(error)
             self.delivery_diagnostics.append({"artifact_id": artifact.id, "reason": "code_render_fallback", "error": str(error)})
@@ -2926,6 +3103,68 @@ class Controller(NSObject):
             else "Window interaction restored."
         )
 
+    def toggleInvertColors_(self, sender):
+        self.set_main_inverted(not self.main_inverted)
+        self.status.setStringValue_(
+            "Main window colors inverted (white text for dark backgrounds)."
+            if self.main_inverted
+            else "Main window colors restored to normal."
+        )
+
+    def toggleInvertSayColors_(self, sender):
+        if not self.say_window:
+            return
+        self.say_window.set_inverted(not self.say_window.inverted)
+        self.status.setStringValue_(
+            "Say window colors inverted (white text for dark backgrounds)."
+            if self.say_window.inverted
+            else "Say window colors set to light (black text for light backgrounds)."
+        )
+
+    @objc.python_method
+    def set_main_inverted(self, enabled):
+        self.main_inverted = bool(enabled)
+        self.apply_main_theme()
+
+    @objc.python_method
+    def apply_main_theme(self):
+        inverted = bool(getattr(self, "main_inverted", False))
+        overlay = bool(self.window.ignoresMouseEvents())
+        self.root.inverted = inverted
+        self.root.background_hex = "000000" if inverted else "f8f4ec"
+        self.window.setAppearance_(
+            A.NSAppearance.appearanceNamed_(A.NSAppearanceNameDarkAqua if inverted else A.NSAppearanceNameAqua)
+        )
+        fg = color("ffffff" if inverted else "30291f")
+        bg = color("000000" if inverted else "fffdf9")
+        win_bg = color("000000" if inverted else "f8f4ec")
+        if overlay:
+            self.root.background_alpha = 0.0 if inverted else 0.05
+        else:
+            self.window.setBackgroundColor_(win_bg)
+            self.root.background_alpha = 1.0
+            for scroll, text in ((self.body_scroll, self.body), (self.code_scroll, self.code_text), (self.input_scroll, self.input)):
+                scroll.setBackgroundColor_(bg)
+                text.setBackgroundColor_(bg)
+        for text in (self.body, self.input):
+            text.setTextColor_(fg)
+            text.setInsertionPointColor_(fg)
+        self.goal.setTextColor_(fg)
+        for view in (self.output_title, self.code_info, self.types_label, self.version_label,
+                     self.activity, self.status, self.setup_status):
+            view.setTextColor_(fg)
+        self.notice_label.setTextColor_(color("ff7b72" if inverted else "a12d29"))
+        if getattr(self.code_text, "code_document", None):
+            self.code_text.set_document(
+                self.code_text.code_document,
+                getattr(self.code_text, "source_language", ""),
+                getattr(self.code_text, "source_path", ""),
+            )
+        for control in self.type_buttons.values():
+            control.setNeedsDisplay_(True)
+        for view in (self.root, self.code_text, self.code_scroll.verticalRulerView(), self.body):
+            view.setNeedsDisplay_(True)
+
     @objc.python_method
     def set_click_through(self, enabled):
         set_overlay_appearance(
@@ -2936,12 +3175,13 @@ class Controller(NSObject):
             buttons=[*self.controls.values(), self.add_button, self.source,
                      self.annotation, self.pin, self.older, self.newer, self.latest, self.copy, self.copy_notes, self.export],
             canvases=[self.graph, self.image_canvas, self.types_canvas, self.code_text, self.code_scroll.verticalRulerView()],
+            root_alpha=0.0 if self.main_inverted else 0.05,
         )
-        for control in self.type_buttons.values():
-            control.setNeedsDisplay_(True)
+        self.apply_main_theme()
         if self.say_window:
             self.say_window.set_click_through(enabled)
         self.relayout()
+        self.update_navigation_controls()
 
     def toggleVisibility_(self, sender):
         self.overlay_hidden = not self.overlay_hidden
@@ -2981,17 +3221,14 @@ class Controller(NSObject):
             "pin": self.togglePin_,
             "copy_clean": self.copyClean_,
             "click_through": self.toggleClickThrough_,
+            "invert_colors": self.toggleInvertColors_,
+            "invert_say_colors": self.toggleInvertSayColors_,
         }
-        debug_views = {"view_context": CONTEXT, "view_files": FILES, "view_history": EVENTS}
         selector = getattr(self, "capture_selector", None)
         capture_visible = bool(selector and selector.window.isVisible())
         target = selector.window if capture_visible else self.window
         if action in handlers:
             handlers[action](None)
-        elif action in debug_views:
-            self.set_debug(True)
-            self.browser.select_type(debug_views[action])
-            self.show_selected_output()
         elif action in {"view_artifact", "view_conversation"}:
             self.set_debug(False)
             key = self.browser.actionable(artifacts=True) if action == "view_artifact" else REPLIES if REPLIES in self.browser.state.types else GUIDANCE
