@@ -261,3 +261,86 @@ class CategoryRetentionTests(unittest.TestCase):
             context.snapshot(), "quick", Cancellation(), lambda _: None
         )
         self.assertIsInstance(result, NoAnswerUpdate)
+
+    def test_say_handoff_conditions_work_and_falls_forward_on_timeout(self):
+        context = ContextStore()
+        context.set_goal("Design request queue workflow")
+        seen_cues = []
+
+        class FastQuick:
+            def generate(self, snapshot, lane, token, progress):
+                if lane == "deep":
+                    seen_cues.append(snapshot.current_say_cues)
+                return answer(lane, snapshot.observations[0].id, "- Pilot: 20 req/s, 2s p95" if lane == "quick" else "work")
+
+        c = CategoryCoordinator(context, lambda _: FastQuick(), say_handoff_seconds=1.0)
+        try:
+            self.assertTrue(c.request(manual=True))
+            got = set()
+            while len(got) < 3:
+                e = c.events.get(timeout=2)
+                if e["type"] == "result":
+                    c.accept(e)
+                    got.add(e["job"].lane)
+            self.assertEqual(seen_cues, ["- Pilot: 20 req/s, 2s p95"])
+        finally:
+            c.close()
+
+        # Timeout fallback: slow quick streams a preview and deep proceeds cleanly at the cap.
+        release = threading.Event()
+        preview_seen = []
+
+        class SlowQuick:
+            def generate(self, snapshot, lane, token, progress):
+                if lane == "quick":
+                    progress("Reply draft: - Pilot: partial preview")
+                    release.wait(2)
+                elif lane == "deep":
+                    preview_seen.append(snapshot.current_say_cues)
+                return answer(lane, snapshot.observations[0].id, lane)
+
+        c2 = CategoryCoordinator(context, lambda _: SlowQuick(), say_handoff_seconds=0.12)
+        try:
+            self.assertTrue(c2.request(manual=True))
+            deadline = time.monotonic() + 1.5
+            deep_done = False
+            while not deep_done and time.monotonic() < deadline:
+                e = c2.events.get(timeout=0.5)
+                if e["type"] == "result" and e["job"].lane == "deep":
+                    deep_done = True
+            self.assertTrue(deep_done)
+            self.assertEqual(preview_seen, ["- Pilot: partial preview"])
+        finally:
+            release.set()
+            c2.close()
+
+    def test_say_handoff_cancellation_wakes_work_immediately(self):
+        context = ContextStore()
+        context.set_goal("Task")
+        release = threading.Event()
+        quick_started = threading.Event()
+
+        class SlowQuick:
+            def generate(self, snapshot, lane, token, progress):
+                if lane == "quick":
+                    quick_started.set()
+                    release.wait(5)
+                token.check()
+                return answer(lane, snapshot.observations[0].id, lane)
+
+        c = CategoryCoordinator(context, lambda _: SlowQuick(), say_handoff_seconds=5.5)
+        try:
+            self.assertTrue(c.request(manual=True))
+            self.assertTrue(quick_started.wait(1))
+            t0 = time.monotonic()
+            c.cancel()
+            cancelled_deep = False
+            while not cancelled_deep and time.monotonic() - t0 < 1.0:
+                e = c.events.get(timeout=0.5)
+                if e["type"] == "cancelled" and e["job"].lane == "deep":
+                    cancelled_deep = True
+            self.assertTrue(cancelled_deep)
+            self.assertLess(time.monotonic() - t0, 0.5)
+        finally:
+            release.set()
+            c.close()

@@ -48,6 +48,30 @@ class Cancellation:
                 pass
 
 
+class _SayHandoff:
+    """Bounded, fail-forward handoff letting Work align with the same request's Say cues."""
+
+    def __init__(self):
+        self.done = threading.Event()
+        self._lock = threading.Lock()
+        self._preview = ""
+        self._final = ""
+
+    def set_preview(self, text: str):
+        with self._lock:
+            self._preview = text
+
+    def finish(self, text: str = ""):
+        with self._lock:
+            if text:
+                self._final = text
+        self.done.set()
+
+    def cues(self) -> str:
+        with self._lock:
+            return self._final or self._preview
+
+
 @dataclass
 class Job:
     request_id: str
@@ -55,6 +79,7 @@ class Job:
     lane: str
     token: Cancellation
     started: float = field(default_factory=time.monotonic)
+    say_handoff: _SayHandoff | None = None
 
 
 def serialized(method):
@@ -95,7 +120,7 @@ def answer_fingerprint(response, observations=()):
 
 
 class Coordinator:
-    def __init__(self, context: ContextStore, provider_for_lane, *, hourly_limit=DEFAULT_HOURLY_REQUESTS, trace=None, independent_quick=False):
+    def __init__(self, context: ContextStore, provider_for_lane, *, hourly_limit=DEFAULT_HOURLY_REQUESTS, trace=None, independent_quick=False, say_handoff_seconds: float = 0.0):
         self._state_lock = threading.RLock()
         self.context, self.provider_for_lane = context, provider_for_lane
         self.events = queue.Queue()
@@ -121,6 +146,7 @@ class Coordinator:
         self.active_lanes = set()
         self.trace = trace
         self.independent_quick = independent_quick
+        self.say_handoff_seconds = max(0.0, float(say_handoff_seconds))
         self.lane_jobs = {}
         self.lane_evidence = {}
         self.previous_quick = None
@@ -231,15 +257,18 @@ class Coordinator:
             self.trace.record("request_started", request_id=self.request_id, session_id=snapshot.session_id,
                               revision=snapshot.revision, observations=len(snapshot.observations),
                               files=len(json.loads(snapshot.verified_files)), snapshot_hash=digest(snapshot.prompt_context()))
+        handoff = _SayHandoff() if (self.say_handoff_seconds > 0 and "quick" in lanes and "deep" in lanes) else None
         for lane in lanes:
             pending = self.queues[lane]
             try:
                 old = pending.get_nowait()
                 if old:
                     old.token.cancel()
+                    if old.say_handoff is not None and old.lane == "quick":
+                        old.say_handoff.finish()
             except queue.Empty:
                 pass
-            job = Job(self.request_id, snapshot, lane, Cancellation())
+            job = Job(self.request_id, snapshot, lane, Cancellation(), say_handoff=handoff if lane in {"quick", "deep"} else None)
             self.lane_jobs[lane] = job
             self.lane_evidence[lane] = key
             self.active_lanes.add(lane)
@@ -286,8 +315,22 @@ class Coordinator:
             if job is None:
                 return
             provider = None
+            handoff = job.say_handoff
+            quick_final = ""
             try:
                 job.token.check()
+                work_snapshot = job.snapshot
+                if lane == "deep" and handoff is not None and self.say_handoff_seconds > 0:
+                    wait_deadline = time.monotonic() + self.say_handoff_seconds
+                    while not handoff.done.is_set() and not job.token.event.is_set():
+                        remaining = wait_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        handoff.done.wait(timeout=min(remaining, 0.05))
+                    job.token.check()
+                    cues = handoff.cues().strip()
+                    if cues:
+                        work_snapshot = replace(job.snapshot, current_say_cues=cues)
                 provider = self.provider_for_lane(lane)
                 choice = getattr(provider, "choice", None)
                 fields = {
@@ -300,19 +343,18 @@ class Coordinator:
                 }
                 if self.trace:
                     self.trace.record("generation_started", **fields)
-                progress = Progress(
-                    lambda text: self.events.put(
-                        {"type": "progress", "request_id": job.request_id, "lane": lane, "job": job, "message": redact(text)}
-                    ),
-                    self.trace,
-                    **fields,
-                )
+                def emit_progress(text, _job=job, _lane=lane, _handoff=handoff):
+                    clean = redact(text)
+                    if _lane == "quick" and _handoff is not None and clean.startswith("Reply draft: "):
+                        _handoff.set_preview(clean[len("Reply draft: "):].strip())
+                    self.events.put({"type": "progress", "request_id": _job.request_id, "lane": _lane, "job": _job, "message": clean})
+                progress = Progress(emit_progress, self.trace, **fields)
                 progress.allow_quick = lambda current_job=job: self.allow_quick(current_job)
                 if lane == "deep" and not getattr(provider, "gates_automatic_refresh", False):
                     self.allow_quick(job)
                 job.token.check()
                 response = provider.generate(
-                    job.snapshot,
+                    work_snapshot,
                     lane,
                     job.token,
                     progress,
@@ -324,6 +366,9 @@ class Coordinator:
                                           elapsed_ms=round((time.monotonic() - job.started) * 1000))
                     self.events.put({"type": "unchanged", "job": job, "reason": response.reason})
                     continue
+                if lane == "quick" and handoff is not None and getattr(response, "conversation", None):
+                    quick_final = "\n".join(c.text for c in response.conversation if getattr(c, "text", "")).strip()
+                    handoff.finish(quick_final)
                 try:
                     response.validate_sources(job.snapshot.observations, json.loads(job.snapshot.verified_files))
                 except ValueError:
@@ -382,6 +427,9 @@ class Coordinator:
                 if not job.token.event.is_set():
                     self.events.put({"type": "error", "job": job, "message": redact(str(error))[:600],
                                      "incomplete": isinstance(error, ResponseIncomplete)})
+            finally:
+                if lane == "quick" and handoff is not None:
+                    handoff.finish(quick_final)
 
     @serialized
     def accept(self, event):

@@ -182,7 +182,7 @@ class Controller(NSObject):
         )
         self.coordinator = CategoryCoordinator(
             self.context, self.get_provider, hourly_limit=self.settings.hourly_requests, trace=self.trace,
-            independent_quick=True,
+            independent_quick=True, say_handoff_seconds=0.0 if self.demo else 5.5,
         )
         self.output_history = OutputHistory(on_append=self.store_output)
         self.visual_output = None

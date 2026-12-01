@@ -186,6 +186,7 @@ class Snapshot:
     automatic_refresh: bool = False
     previous_quick_answer: str = "{}"
     capture_filter_version: str = ""
+    current_say_cues: str = ""
 
     def observation_records(self) -> list[dict]:
         observations = []
@@ -226,6 +227,8 @@ class Snapshot:
             "restored_history_requires_fresh_evidence": self.restored,
             "inspection_results": json.loads(self.inspection_results),
         }
+        if self.current_say_cues:
+            data["current_say_cues"] = self.current_say_cues
         return data
 
 
